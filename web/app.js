@@ -65,6 +65,12 @@ async function init() {
     $("verify_tls").checked = cfg.verify_tls !== false;
     $("offline").checked = !!cfg.offline;
     $("render_mode").value = cfg.render_mode || "hybrid";
+    // 自动登录：默认值来自 config.yaml，界面上改动只影响本次任务
+    $("login_enabled").checked = !!cfg.login_enabled;
+    $("login_user").value = cfg.login_username || "";
+    $("login_url").value = cfg.login_url || "";
+    $("row-login").style.display = $("login_enabled").checked ? "" : "none";
+    refreshLoginState();
     renderReady = !!cfg.render_ready;
     updateRenderHint();
     $("live-concurrency").value = cfg.concurrency;
@@ -143,6 +149,127 @@ $("llm").addEventListener("change", syncAuditJson);
 $("render_mode").addEventListener("change", updateRenderHint);
 $("offline").addEventListener("change", applyOfflineUI);
 
+// 自动登录：勾选后才展开账号密码输入框，不用时不占地方
+$("login_enabled").addEventListener("change", () => {
+  $("row-login").style.display = $("login_enabled").checked ? "" : "none";
+});
+
+// ---------- 登录态（受控浏览器采集 / 手动粘贴）----------
+// 适用登录页带验证码、滑块、短信的场景：人工登录完成后，把会话取走复用。
+function renderLoginState(st, extra) {
+  const el = $("login-state-summary");
+  const lines = [];
+  if (st.has_state) {
+    const src = st.source === "cdp" ? "浏览器采集" : "手动粘贴";
+    lines.push("已保存 " + st.cookie_count + " 个 cookie（" + src + "，" + st.saved_at + "）");
+    if (st.names && st.names.length) lines.push("含 " + st.names.join("、"));
+  } else {
+    lines.push("尚未保存登录态");
+  }
+  if (st.session && st.session.note) lines.push(st.session.note);
+  el.textContent = lines.join(" ｜ ");
+  el.className = "state-line" + (st.has_state ? " ok" : "");
+
+  const hint = $("grab-hint");
+  if (extra && extra.detail) {
+    hint.textContent = extra.detail + ((extra.warnings && extra.warnings.length)
+      ? "（" + extra.warnings.join("；") + "）" : "");
+    hint.style.color = extra.ok ? "var(--ok)" : "var(--err)";
+  } else if (extra && extra.error) {
+    hint.textContent = extra.error;
+    hint.style.color = "var(--err)";
+  }
+}
+
+async function refreshLoginState() {
+  try {
+    renderLoginState(await fetchJSON("/api/login/state"));
+  } catch (e) { /* 配置加载阶段失败不阻断 */ }
+}
+
+$("grab-launch").addEventListener("click", async () => {
+  const hint = $("grab-hint");
+  hint.textContent = "正在启动受控浏览器…（首次可能要几秒）";
+  hint.style.color = "";
+  try {
+    const st = await fetchJSON("/api/login/launch", {
+      method: "POST",
+      body: { seeds: $("seeds").value, url: $("login_url").value.trim() },
+    });
+    renderLoginState(st, st.error ? { error: st.error } : { ok: true, detail: st.session && st.session.note });
+  } catch (e) {
+    renderLoginState({}, { error: "启动失败：" + e });
+  }
+});
+
+$("grab-read").addEventListener("click", async () => {
+  const hint = $("grab-hint");
+  hint.textContent = "正在读取登录态…";
+  hint.style.color = "";
+  try {
+    const st = await fetchJSON("/api/login/grab", {
+      method: "POST",
+      body: { domains: $("domains").value },
+    });
+    renderLoginState(st, st.error ? { error: st.error } : st);
+  } catch (e) {
+    renderLoginState({}, { error: "读取失败：" + e });
+  }
+});
+
+$("cookie-save").addEventListener("click", async () => {
+  const text = $("cookie-paste").value.trim();
+  if (!text) return alert("请先粘贴 Cookie 字符串，形如 JSESSIONID=xxx; token=yyy");
+  try {
+    const st = await fetchJSON("/api/login/paste", {
+      method: "POST",
+      body: { text: text, domains: $("domains").value },
+    });
+    if (!st.error && st.ok) $("cookie-paste").value = "";
+    renderLoginState(st, st.error ? { error: st.error } : st);
+  } catch (e) {
+    renderLoginState({}, { error: "保存失败：" + e });
+  }
+});
+
+$("grab-clear").addEventListener("click", async () => {
+  if (!confirm("确定清除已保存的登录态？\n\n清除后扫描将不再携带该会话。")) return;
+  try {
+    const st = await fetchJSON("/api/login/clear", { method: "POST" });
+    renderLoginState(st, { ok: true, detail: "已清除登录态" });
+  } catch (e) {
+    renderLoginState({}, { error: "清除失败：" + e });
+  }
+});
+
+// 诊断：各浏览器 cookie 数据库的加密格式，用来解释"为什么不能直接读浏览器 cookie"
+$("grab-probe").addEventListener("click", async () => {
+  const hint = $("grab-hint");
+  hint.textContent = "正在检测本机浏览器…";
+  hint.style.color = "";
+  try {
+    const r = await fetchJSON("/api/login/probe");
+    if (r.error) {
+      hint.textContent = r.error;
+      hint.style.color = "var(--err)";
+      return;
+    }
+    const rows = r.reports || [];
+    if (!rows.length) {
+      hint.textContent = "没检测到 Chromium 系浏览器的 cookie 数据库";
+      hint.style.color = "var(--err)";
+      return;
+    }
+    hint.textContent = rows.map((x) =>
+      x.browser + "/" + x.profile + "：" + (x.total || 0) + " 条，" + (x.format || "未知") +
+      (x.detail ? "（" + x.detail + "）" : "")).join("　｜　");
+    hint.style.color = "";
+  } catch (e) {
+    hint.textContent = "检测失败：" + e;
+    hint.style.color = "var(--err)";
+  }
+});
+
 // ---------- 从种子提取域名 ----------
 $("extract-domains").addEventListener("click", () => {
   const lines = $("seeds").value.split(/\r?\n/).map((s) => s.trim()).filter((s) => s && !s.startsWith("#"));
@@ -166,6 +293,10 @@ $("start").addEventListener("click", async () => {
   const domains = $("domains").value.split(/[,，、;；\s]+/).map((s) => s.trim()).filter(Boolean);
   if (!seeds.length) return alert("请填写授权扫描清单（URL、主机名或 IP 均可）");
   if (!domains.length) return alert("请填写授权域名白名单（安全约束，未填拒绝运行）");
+  // 勾了自动登录却没填账号密码：提前拦住，否则白跑一轮未登录的扫描
+  if ($("login_enabled").checked && (!$("login_user").value.trim() || !$("login_pass").value)) {
+    return alert("已勾选自动登录，但账号或密码为空。\n\n请填写账号密码，或取消勾选「自动登录」。");
+  }
 
   // 运行中点击 = 放弃当前任务，按现在的模式/参数立刻重开（模式选错的主路径）
   const busy = isActive(currentStatus);
@@ -193,6 +324,11 @@ $("start").addEventListener("click", async () => {
     render_mode: $("render_mode").value,
     mode: currentMode,
     out_dir: $("out_dir").value.trim(),
+    // 自动登录：密码只随本次请求发一次，后端不落盘、不进日志
+    login_enabled: $("login_enabled").checked,
+    login_user: $("login_user").value.trim(),
+    login_pass: $("login_pass").value,
+    login_url: $("login_url").value.trim(),
     force: busy,          // 给后端顺手兜底：即使复位接口没走到也能抢占
   };
   startedAt = Date.now();

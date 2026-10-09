@@ -99,6 +99,10 @@ class Fetcher:
                     "text/html,application/xhtml+xml,application/javascript,"
                     "application/json,*/*;q=0.8"
                 ),
+                # 登录态注入：自动登录成功后由 cfg.scan.cookie 提供。
+                # extra_headers 放在最后，允许覆盖上面任何一项（如自定义 Token）。
+                **({"Cookie": cfg.scan.cookie} if getattr(cfg.scan, "cookie", "") else {}),
+                **dict(getattr(cfg.scan, "extra_headers", None) or {}),
             },
             # 连接池上限给足余量：运行时并发最高可调到 500，加上接口探测的半并发，
             # 避免"提高并发却被连接池卡住"。

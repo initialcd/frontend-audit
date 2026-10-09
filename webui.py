@@ -25,6 +25,23 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
 from core.auditor import Auditor
+from core.auth import run_login
+from core.browser_login import (
+    clear_state as clear_login_state,
+    cookies_to_header,
+    describe_state,
+    filter_cookies,
+    find_browsers,
+    free_port,
+    grab_via_cdp,
+    grab_via_text,
+    launch_login_browser,
+    load_state as load_login_state,
+    profile_dir,
+    probe_cookie_files,
+    save_state as save_login_state,
+    wait_debug_port,
+)
 from core.config import Config
 from core.dedup import Dedup
 from core.fetcher import Fetcher
@@ -37,6 +54,7 @@ from storage.reporter import write_reports
 
 ROOT = Path(__file__).resolve().parent
 WEB = ROOT / "web"
+LOGIN_STATE = ROOT / "login_state.json"
 
 logger = logging.getLogger("webui")
 
@@ -65,6 +83,15 @@ class MemoryHandler(logging.Handler):
 
 # ---------- 扫描状态 ----------
 ACTIVE_STATUSES = ("running", "paused", "cancelling")
+
+
+def _state_age_days(saved_at: str) -> int:
+    """已保存登录态距今多少天；解析失败按 0 处理（不误报过期）。"""
+    try:
+        t = time.strptime(saved_at, "%Y-%m-%d %H:%M:%S")
+        return max(0, int((time.time() - time.mktime(t)) // 86400))
+    except (ValueError, TypeError):
+        return 0
 
 
 class ScanState:
@@ -331,6 +358,67 @@ class ScanManager:
         if "verify_tls" in params:
             cfg.scan.verify_tls = bool(params["verify_tls"])
         cfg.scope.domains = list(params.get("domains", []))
+
+        # ===== 已保存的登录态：优先级最高（人工登录过，最可靠）=====
+        # 来源是界面上的「采集」（受控浏览器 + CDP）或「手动粘贴」，落在 login_state.json。
+        saved = load_login_state(LOGIN_STATE)
+        if saved:
+            picked, warn = filter_cookies(saved.get("cookies") or [], cfg.scope.domains)
+            if warn:
+                state.logs.append("[!] " + warn)
+            if picked:
+                cfg.scan.cookie = cookies_to_header(picked)
+                state.logs.append(
+                    f"[*] 使用已保存的登录态：{saved.get('saved_at', '')} 采集，"
+                    f"{len(picked)} 个 cookie 匹配白名单")
+                age_days = _state_age_days(saved.get("saved_at", ""))
+                if age_days >= 1:
+                    state.logs.append(
+                        f"[!] 该登录态采集于 {age_days} 天前，可能已过期；"
+                        "若结果异常请重新采集")
+            else:
+                state.logs.append("[!] 已保存的登录态里没有匹配白名单的 cookie → 本次不带登录态")
+
+        # ===== 可选自动登录：用账号密码换会话，成功后注入抓取与渲染链路 =====
+        # 不勾选时这一步整体跳过，行为与没有该功能时完全一致。
+        # 密码只在本进程内存里存活，不落盘、不进日志、不回传给前端。
+        if params.get("login_enabled"):
+            cfg.login.enabled = True
+            cfg.login.username = str(params.get("login_user", "") or "").strip()
+            cfg.login.password = str(params.get("login_pass", "") or "")
+            if str(params.get("login_url", "") or "").strip():
+                cfg.login.url = str(params["login_url"]).strip()
+            seeds = list(params.get("seeds", []) or [])
+            if not cfg.login.username or not cfg.login.password:
+                state.logs.append("[!] 已勾选自动登录，但账号或密码为空 → 本次跳过登录")
+            elif not seeds:
+                state.logs.append("[!] 已勾选自动登录，但没有种子 URL → 本次跳过登录")
+            else:
+                state.logs.append(f"[*] 自动登录：以账号 {cfg.login.username} 登录 "
+                                  f"{cfg.login.url or seeds[0]} …")
+                lr = await asyncio.to_thread(run_login, cfg, seeds[0])
+                for w in lr.warnings:
+                    state.logs.append("[!] " + w)
+                if lr.ok:
+                    cfg.scan.cookie = lr.cookie_header
+                    state.logs.append(
+                        f"[*] 自动登录成功：已获取会话（{lr.cookie_count} 个 Cookie），"
+                        "后续抓取与渲染都会带上登录态")
+                    state.logs.append("    细节：" + lr.detail)
+                else:
+                    state.logs.append("[!] 自动登录失败：" + lr.reason)
+                    if lr.detail:
+                        state.logs.append("    细节：" + lr.detail)
+                    if lr.cookie_header:
+                        # 会话仍然注入：部分系统在"未登录"判定上是误报，带上总比不带强
+                        cfg.scan.cookie = lr.cookie_header
+                    if cfg.scan.cookie:
+                        state.logs.append("[*] 已有可用登录态，继续按该登录态扫描")
+                    else:
+                        state.logs.append(
+                            "[!] 本次仍会继续，但登录后的页面会抓到登录页/未授权内容，"
+                            "结果不代表登录后界面；可改用「采集」或「手动粘贴」登录态")
+
         # 每个任务独占一套状态库与报告目录（含 scan_id）。旧任务被取消/放弃后
         # 无论是否收尾完毕，都不会污染新任务：新库是空的，种子一定会被真正抓取。
         db_path = f"state-ui-{state.scan_id}.db"
@@ -501,7 +589,46 @@ class ScanManager:
             pass
 
 
+class LoginSession:
+    """受控浏览器的登录态采集会话：记录进程与调试端口。
+
+    独立 profile + 独立调试端口，与你日常用的那个浏览器实例完全隔离：
+    不需要关掉它，也不会碰到它的任何数据。
+    """
+
+    def __init__(self):
+        self.proc = None
+        self.port = 0
+        self.exe = ""
+        self.browser = ""
+        self.ready = False
+        self.note = ""
+
+    @property
+    def alive(self) -> bool:
+        return bool(self.proc and self.proc.poll() is None)
+
+    def snapshot(self) -> dict:
+        return {
+            "launched": self.alive,
+            "port": self.port,
+            "browser": self.browser,
+            "exe": self.exe,
+            "ready": bool(self.ready and self.alive),
+            "note": self.note,
+        }
+
+    def reset(self) -> None:
+        self.proc = None
+        self.port = 0
+        self.exe = ""
+        self.browser = ""
+        self.ready = False
+        self.note = ""
+
+
 MGR: ScanManager | None = None
+LOGIN = LoginSession()
 
 
 # ---------- HTTP 处理 ----------
@@ -557,6 +684,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._serve_file(target, MIME.get(target.suffix.lower(), "application/octet-stream"))
         if path == "/api/config":
             return self._json(self._config_view())
+        if path == "/api/login/state":
+            return self._json(self._login_view())
+        if path == "/api/login/browsers":
+            return self._json({"browsers": find_browsers()})
+        if path == "/api/login/probe":
+            # 诊断用：各浏览器 cookie 数据库的加密格式（v10 可读 / v20 解不开）
+            return self._json({"reports": probe_cookie_files([])})
         if path == "/api/scan/status":
             snap = MGR.state.live_snapshot()
             # can_start：当前是否可以直接开新任务（取消中也可强制重开）
@@ -604,6 +738,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(MGR.resume())
         if path == "/api/scan/config":
             return self._json(MGR.update_config(params))
+        if path == "/api/login/launch":
+            return self._handle_login_launch(params)
+        if path == "/api/login/grab":
+            return self._handle_login_grab(params)
+        if path == "/api/login/paste":
+            return self._handle_login_paste(params)
+        if path == "/api/login/clear":
+            return self._handle_login_clear()
         return self._json({"error": "not found"}, 404)
 
     def _handle_start(self, params: dict) -> None:
@@ -687,6 +829,88 @@ class Handler(BaseHTTPRequestHandler):
         f = d / "report.md"
         return self._serve_file(f, MIME[".md"]) if f.exists() else self._json({"error": "报告不存在"}, 404)
 
+    # ---- 登录态：受控浏览器采集 / 手动粘贴 ----
+
+    def _login_view(self) -> dict:
+        """给界面的登录态摘要：不回传 cookie 值本身。"""
+        st = describe_state(load_login_state(LOGIN_STATE))
+        st["session"] = LOGIN.snapshot()
+        return st
+
+    def _handle_login_launch(self, params: dict) -> None:
+        """启动受控浏览器（独立 profile + 调试端口），供用户人工登录。"""
+        browsers = find_browsers()
+        if not browsers:
+            return self._json({
+                "error": "本机没找到 Chromium 系浏览器（Chrome / Edge / 360 / QQ 均可）"
+            })
+        want = str(params.get("browser", "") or "").strip()
+        exe = want if any(b["path"] == want for b in browsers) else browsers[0]["path"]
+
+        url = str(params.get("url", "") or "").strip()
+        if not url:
+            seeds = [s.strip() for s in str(params.get("seeds", "") or "").splitlines() if s.strip()]
+            url = seeds[0] if seeds else ""
+        if not url:
+            return self._json({"error": "请先在「授权扫描清单」里填一个目标地址"})
+        if not url.startswith(("http://", "https://")):
+            url = "http://" + url
+
+        if LOGIN.alive:
+            try:
+                LOGIN.proc.terminate()
+            except Exception:  # noqa: BLE001
+                pass
+        LOGIN.reset()
+        port = free_port()
+        try:
+            proc = launch_login_browser(exe, url, profile_dir(ROOT), port)
+        except OSError as exc:
+            return self._json({"error": f"启动浏览器失败：{exc}"})
+
+        LOGIN.proc, LOGIN.port, LOGIN.exe = proc, port, exe
+        LOGIN.browser = Path(exe).name
+        info = wait_debug_port(port, timeout=15)
+        LOGIN.ready = bool(info)
+        if info:
+            LOGIN.browser = str(info.get("Browser") or LOGIN.browser)
+            LOGIN.note = (f"已打开 {url}：请在弹出的浏览器里登录（验证码人工输入），"
+                          "登录成功后回来点「读取登录态」")
+        else:
+            LOGIN.note = ("浏览器已启动但调试端口未就绪：可能是版本过旧或安全软件拦截，"
+                          "可改用手动粘贴 Cookie")
+        self._json(self._login_view())
+
+    def _handle_login_grab(self, params: dict) -> None:
+        """从受控浏览器取走登录态（由浏览器自己解密，与本地加密方案无关）。"""
+        if not LOGIN.port:
+            return self._json({"error": "请先点「打开浏览器登录」启动受控浏览器"})
+        if not LOGIN.alive:
+            return self._json({"error": "受控浏览器已关闭，请重新点「打开浏览器登录」"})
+        domains = parse_domains(str(params.get("domains", "") or ""))
+        res = grab_via_cdp(LOGIN.port, domains)
+        if res.ok:
+            save_login_state(LOGIN_STATE, res, domains)
+        view = self._login_view()
+        view.update({"ok": res.ok, "detail": res.detail,
+                     "warnings": res.warnings, "cookie_count": len(res.cookies)})
+        self._json(view)
+
+    def _handle_login_paste(self, params: dict) -> None:
+        """手动粘贴 Cookie 字符串（任何环境都可用的兜底通道）。"""
+        domains = parse_domains(str(params.get("domains", "") or ""))
+        res = grab_via_text(str(params.get("text", "") or ""))
+        if res.ok:
+            save_login_state(LOGIN_STATE, res, domains)
+        view = self._login_view()
+        view.update({"ok": res.ok, "detail": res.detail,
+                     "warnings": res.warnings, "cookie_count": len(res.cookies)})
+        self._json(view)
+
+    def _handle_login_clear(self) -> None:
+        clear_login_state(LOGIN_STATE)
+        self._json(self._login_view())
+
     def _config_view(self) -> dict:
         cfg = MGR.base_cfg
         renderer = Renderer(cfg)
@@ -704,6 +928,11 @@ class Handler(BaseHTTPRequestHandler):
             "render_ready": renderer.available() and renderer.browser_ready(),
             "verify_tls": cfg.scan.verify_tls,
             "offline": cfg.scan.offline,
+            # 自动登录：只回传非敏感项，密码绝不回传给前端
+            "login_enabled": cfg.login.enabled,
+            "login_username": cfg.login.username,
+            "login_url": cfg.login.url,
+            "login_method": cfg.login.method,
             # 离线可用性：下载模式永远可离线；审计模式在无 Key 时自动降级为纯本地正则
             "network_required": False,
             "offline_ready": True,

@@ -16,3 +16,8 @@ dump/
 dump-*/
 config.yaml
 config.local.yaml
+
+# ---- 登录态与浏览器 profile：含会话 Cookie，绝不能提交 ----
+login_state.json
+login_state*.json
+_login_profile

@@ -36,7 +36,7 @@ from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
 from core.config import Config
-from core.normalizer import is_in_scope, normalize_url, resolve_url
+from core.normalizer import is_in_scope, is_static_asset, normalize_url, resolve_url
 
 logger = logging.getLogger(__name__)
 
@@ -63,21 +63,30 @@ JS_HOOK_SCRIPT = r"""
     }
 
     // 1. 拦截 eval()
-    const _origEval = window.eval;
-    window.eval = function(code) {
-        safeAdd({type: 'eval', code: (typeof code === 'string' ? code.substring(0, 500) : String(code).substring(0, 500))});
-        return _origEval.apply(this, arguments);
-    };
+    // 默认关闭。原因与下面的 new Function 相同：Playwright 执行 page.evaluate 时经由
+    // Runtime.evaluate / 函数构造路径，会被这条拦截捕获，于是工具自己的每一次注入
+    // （滚动、hover、填表、提取路由、收集结果）都变成一条"动态代码发现"，
+    // 全是误报且数量压过真实发现。需要时用 window.__frontend_audit_hook_eval__ = true 打开。
+    if (window.__frontend_audit_hook_eval__) {
+        const _origEval = window.eval;
+        window.eval = function(code) {
+            safeAdd({type: 'eval', code: (typeof code === 'string' ? code.substring(0, 500) : String(code).substring(0, 500))});
+            return _origEval.apply(this, arguments);
+        };
+    }
 
-    // 2. 拦截 new Function()
-    const _origFunction = window.Function;
-    window.Function = function() {
-        const args = Array.from(arguments);
-        const body = args.pop() || '';
-        safeAdd({type: 'newFunction', code: String(body).substring(0, 500)});
-        return _origFunction.apply(this, arguments);
-    };
-    window.Function.prototype = _origFunction.prototype;
+    // 2. 拦截 new Function()（默认关闭，理由同上）
+    // 现代前端打包产物几乎不用 new Function，而误报代价极高，因此默认不装。
+    if (window.__frontend_audit_hook_function__) {
+        const _origFunction = window.Function;
+        window.Function = function() {
+            const args = Array.from(arguments);
+            const body = args.pop() || '';
+            safeAdd({type: 'newFunction', code: String(body).substring(0, 500)});
+            return _origFunction.apply(this, arguments);
+        };
+        window.Function.prototype = _origFunction.prototype;
+    }
 
     // 3. 拦截 document.createElement('script')
     const _origCreateElement = document.createElement.bind(document);
@@ -155,7 +164,11 @@ def is_spa_shell(html: str, external_scripts: list[str]) -> bool:
 class RenderResult:
     """增强渲染结果，包含 CDP 拦截 + JS Hook 的所有收集数据。"""
     js_urls: list[str] = field(default_factory=list)
-    """CDP 层拦截到的所有 JS 文件 URL"""
+    """CDP 层发现的待抓 URL：会交给抓取层重新原始抓取并审计。
+
+    render_capture="all"（默认）时含 HTML 页面、JSON / XML 接口、无后缀接口与脚本；
+    render_capture="js" 时只有脚本。静态资源（图片 / CSS / 字体 / 媒体）始终排除。
+    """
     hook_findings: list[dict] = field(default_factory=list)
     """JS Hook 捕获的动态代码执行记录"""
     collected_scripts: list[str] = field(default_factory=list)
@@ -301,6 +314,35 @@ class Renderer:
             except Exception:  # noqa: BLE001
                 pass
 
+    async def _apply_login_state(self, context, url: str) -> None:
+        """把登录态写进浏览器上下文：Cookie 优先，附加请求头兜底。
+
+        用 add_cookies 而不是只塞请求头，是因为不少 SPA 从 document.cookie 里读会话
+        标识；只改请求头的话页面脚本看不到，路由守卫照样把请求踢回登录页。
+        """
+        cookie = getattr(self.cfg.scan, "cookie", "") or ""
+        extra = dict(getattr(self.cfg.scan, "extra_headers", None) or {})
+        if cookie:
+            pairs = []
+            for part in cookie.split(";"):
+                part = part.strip()
+                if not part or "=" not in part:
+                    continue
+                name, _, value = part.partition("=")
+                pairs.append({"name": name.strip(), "value": value.strip(), "url": url})
+            if pairs:
+                try:
+                    await context.add_cookies(pairs)
+                    logger.debug("已向渲染上下文注入 %d 个登录 Cookie", len(pairs))
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("add_cookies 失败，回退为请求头注入：%s", exc)
+                    extra["Cookie"] = cookie
+        if extra:
+            try:
+                await context.set_extra_http_headers(extra)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("附加请求头注入失败：%s", exc)
+
     # ========== 主入口 ==========
 
     async def render_and_collect(
@@ -320,9 +362,35 @@ class Renderer:
 
         domains = self.cfg.scope.domains
         allow_sub = self.cfg.scope.allow_subdomains
+        # CDP 层发现的可抓 URL。
+        # capture="all"（默认）时连页面与接口一起收，避免漏掉"JS 跳转后到底到了哪个
+        # 界面"这类只有运行期才知道的地址；静态资源（图片 / CSS / 字体 / 媒体）始终排除。
+        # capture="js" 是旧行为，只收脚本，抓取量最小。
+        capture = str(getattr(self.cfg.scan, "render_capture", "all") or "all").lower()
+        excluded = self.cfg.scan.excluded_extensions
         seen_js: set[str] = set()
         js_urls: list[str] = []
         blocked: list[str] = []
+
+        def _keep(rurl: str) -> None:
+            """判断该 URL 是否值得交给抓取层重新原始抓取（同域 + 非静态资源 + 未见过）。"""
+            if not rurl or rurl.startswith(("data:", "blob:", "about:", "javascript:")):
+                return
+            try:
+                canon = normalize_url(rurl)
+            except Exception:  # noqa: BLE001
+                return
+            if canon in seen_js:
+                return
+            if not is_in_scope(canon, domains, allow_sub):
+                return
+            if capture == "js":
+                if not rurl.split("?")[0].endswith((".js", ".mjs")):
+                    return
+            elif is_static_asset(canon, excluded):
+                return
+            seen_js.add(canon)
+            js_urls.append(canon)
         # 离线模式配合 domcontentloaded：阻断外链后仍可能有长连接（WebSocket/SSE），
         # 等 networkidle 会白等到超时。
         wait_until = "domcontentloaded" if offline else "networkidle"
@@ -331,6 +399,9 @@ class Renderer:
             user_agent=self.cfg.scan.user_agent,
             ignore_https_errors=not self.cfg.scan.verify_tls,
         )
+        # 登录态注入：自动登录拿到的会话必须进浏览器上下文，否则渲染出来的仍是
+        # 未登录页面（SPA 的路由守卫会直接跳登录页，动态 chunk 一个都不加载）。
+        await self._apply_login_state(context, url)
 
         if offline:
             async def _offline_guard(route):
@@ -352,26 +423,19 @@ class Renderer:
         # ===== 第一层：CDP 协议层拦截所有请求/响应 =====
         async def on_request(request):
             try:
-                rurl = str(request.url)
-                # 拦截所有 JS 请求（无论后缀是什么）
-                if rurl.split("?")[0].endswith((".js", ".mjs")):
-                    canon = normalize_url(rurl)
-                    if is_in_scope(canon, domains, allow_sub) and canon not in seen_js:
-                        seen_js.add(canon)
-                        js_urls.append(canon)
+                _keep(str(request.url))
             except Exception:  # noqa: BLE001
                 pass
 
         async def on_response(response):
+            # capture="all" 时 on_request 已经全收；这里只在 capture="js" 下补漏：
+            # URL 不带 .js 后缀、但响应 Content-Type 确实是 JS 的情况。
+            if capture != "js":
+                return
             try:
-                rurl = str(response.url)
                 ct = (response.headers.get("content-type") or "").lower()
-                # 拦截所有 JS 响应（包括 URL 不带 .js 后缀但 Content-Type 是 JS 的）
                 if "javascript" in ct or "ecmascript" in ct:
-                    canon = normalize_url(rurl)
-                    if is_in_scope(canon, domains, allow_sub) and canon not in seen_js:
-                        seen_js.add(canon)
-                        js_urls.append(canon)
+                    _keep(str(response.url))
             except Exception:  # noqa: BLE001
                 pass
 
@@ -416,7 +480,7 @@ class Renderer:
             result.blocked_urls = list(dict.fromkeys(blocked))
 
             logger.info(
-                "增强渲染完成：CDP 拦截 %d 个 JS，Hook 捕获 %d 条，路由 %d 个",
+                "增强渲染完成：CDP 发现 %d 个可抓资源，Hook 捕获 %d 条，路由 %d 个",
                 len(result.js_urls), len(hook_data), len(routes),
             )
             if result.blocked_urls:

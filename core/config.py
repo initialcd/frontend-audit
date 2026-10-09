@@ -41,6 +41,11 @@ class ScanConfig(BaseModel):
     render_enabled: bool = True         # 启用 Playwright 渲染
     render_mode: str = "hybrid"         # off=纯httpx / hybrid=仅SPA空壳启用 / full=全部HTML启用增强渲染
     render_max_clicks: int = 30         # 渲染时最多点击多少个元素触发懒加载
+    render_capture: str = "all"         # 渲染期 CDP 收集范围：all=页面+接口+脚本（抓全）/ js=只收脚本
+    cookie: str = ""                    # 登录态 Cookie 头：自动登录成功后由程序写入，一般不用手填
+    extra_headers: dict[str, str] = Field(
+        default_factory=dict            # 附加请求头（如自定义 Token），会覆盖同名默认头
+    )
     user_agent: str = (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
         "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
@@ -98,6 +103,24 @@ class StorageConfig(BaseModel):
     output_dir: str = "reports"
 
 
+class LoginConfig(BaseModel):
+    """可选自动登录：勾选后用账号密码登录一次，会话注入抓取与渲染链路。
+
+    默认全空且 enabled=False，即"不登录"，与改动前行为完全一致。
+    用户只需在界面填账号密码：登录接口、字段名、CSRF token 都会自动识别。
+    """
+
+    enabled: bool = False
+    url: str = ""                # 登录接口/登录页；留空则用第一个种子并自动识别
+    username: str = ""
+    password: str = ""
+    user_field: str = ""         # 留空则从登录页表单自动推断
+    pass_field: str = ""
+    method: str = "form"         # form=表单提交 / json=JSON 提交
+    csrf: bool = True            # 自动提取并携带 CSRF / 隐藏 token
+    extra_fields: dict[str, str] = Field(default_factory=dict)
+
+
 class Config(BaseModel):
     deepseek: DeepSeekConfig = Field(default_factory=DeepSeekConfig)
     scan: ScanConfig = Field(default_factory=ScanConfig)
@@ -105,6 +128,7 @@ class Config(BaseModel):
     proxy: ProxyConfig = Field(default_factory=ProxyConfig)
     methods: MethodsConfig = Field(default_factory=MethodsConfig)
     storage: StorageConfig = Field(default_factory=StorageConfig)
+    login: LoginConfig = Field(default_factory=LoginConfig)
 
     @classmethod
     def load(cls, path: str | Path) -> "Config":

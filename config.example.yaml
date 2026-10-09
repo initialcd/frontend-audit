@@ -31,6 +31,7 @@ scan:
   render_enabled: true           # 启用 Playwright 渲染（需装 playwright）
   render_mode: "hybrid"          # off=纯httpx / hybrid=仅SPA空壳启用增强渲染 / full=全部HTML启用增强渲染
   render_max_clicks: 30          # 渲染时最多点击多少个元素触发懒加载
+  render_capture: "all"          # 渲染期 CDP 收集范围：all=页面+接口+脚本（抓全，默认）/ js=只收脚本
   user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
   allowed_content_types:
     - "text/html"
@@ -72,6 +73,20 @@ scope:
   # 每个主域名（含其子域）的资产独立分组，按 max_nodes_per_domain 独立配额，互不挤占。
   domains: []
   allow_subdomains: true         # false = 严格同域（子域不再自动纳入白名单）
+
+login:
+  # 可选自动登录。日常用界面里的「自动登录」勾选框 + 账号密码输入框即可，
+  # 这里只是默认值；不勾选时完全不登录，行为与不带本功能时一致。
+  # 注意：密码填在界面里不落盘、不进日志；填在本文件里则明文存于磁盘。
+  enabled: false
+  url: ""              # 登录接口/登录页；留空则用第一个种子，并自动识别表单 action
+  username: ""
+  password: ""
+  user_field: ""       # 留空则从登录页表单自动推断（兼容 userName/passWord/j_username 等）
+  pass_field: ""
+  method: "form"       # form=表单提交 / json=JSON 提交
+  csrf: true           # 自动提取并携带 CSRF / 隐藏 token
+  extra_fields: {}     # 额外固定字段，如 {"tenantId": "1"}
 
 proxy:
   enabled: false

@@ -12,10 +12,12 @@
 - JSON 配置块分析：内联 JSON 中的安全字段哈希泄露检测。
 - LLM 二次审计：把正则命中的可疑片段交给 DeepSeek 确认，默认只对 JS 开启，JSON 可按需开启。未配置 Key 时自动降级为纯本地正则，不报错、不中断。
 - 接口探测：对发现的 API 路径发 OPTIONS / POST，判断可用方法与 CORS。
-- 增强渲染：Playwright + CDP + JS Hook，捕获 SPA 动态加载的代码。
+- 增强渲染：Playwright + CDP + JS Hook。渲染期把浏览器实际请求的资源（脚本、页面、接口）全部交给抓取层重新原始抓取 —— 包含只有运行期才知道地址的 JS 跳转目标与 AJAX 接口。
 - 域名白名单约束：未配置白名单拒绝运行，递归不越界。
 - 多主域名并存：白名单支持多个主域名，资产按最长匹配分组，各组独立配额。
 - Web UI 实时结果：运行中「发现 / 接口 / 节点 / 文件」选项卡动态刷新，无需等任务完成。
+- 可选自动登录：勾选后用账号密码登录一次，会话注入抓取与渲染链路，用于审计登录后才能看到的页面。字段名、登录接口、CSRF token 全自动识别，登录后带会话复访验证，失败写明原因。纯标准库实现，离线版同样可用。
+- 登录态采集：登录页带验证码 / 滑块时，用独立 profile 启动受控浏览器，人工登录后经 CDP 把会话取走复用 —— 不碰你日常浏览器的数据，也不用关掉它。
 
 ## 安装
 
@@ -69,6 +71,7 @@ scan:
   llm_full_audit: false  # 全量片段送 LLM：对无正则命中但可能有语义漏洞的 JS 也送全文片段
   llm_full_audit_domains: []  # 特定域名白名单：命中则全量片段送 LLM
   render_mode: "hybrid"  # off / hybrid / full
+  render_capture: "all"  # all=渲染期收集页面+接口+脚本（抓全，默认） / js=只收脚本
 
 scope:
   domains: []            # 授权域名白名单，必填（支持多主域名，见下文）
@@ -169,6 +172,11 @@ python main.py --download -u targets.txt --domains example.com -o ./dump -d 3
 | `-o` / `--output` | `downloads` | 下载模式输出目录 |
 | `--render` | 配置值 | 增强渲染模式：`off` / `hybrid` / `full` |
 | `--fresh` | 关 | 清空历史状态库后从零重扫（不加则重跑同一目标会因命中去重记录而显示「成功 0」） |
+| `--login-user` | 空 | 可选自动登录账号（需与 `--login-pass` 同时给出），详见「自动登录」 |
+| `--login-pass` | 空 | 可选自动登录密码 |
+| `--login-url` | 空 | 登录接口 / 登录页 URL，默认用第一个种子并自动识别表单 action |
+| `--cookie` | 空 | 直接指定 Cookie 字符串（如 `'JSESSIONID=xxx; token=yyy'`），验证码站点的常用入口 |
+| `--cookie-file` | `login_state.json` | 从保存的登录态文件读取 Cookie |
 | `-v` / `--verbose` | 关 | 输出 DEBUG 日志 |
 
 CLI 的 `--download` 与 Web UI 的仅下载模式**走同一套 Orchestrator 引擎**（`download_only=True`），能力完全一致：增强渲染、节点预算控制、统一的 URL 规范化与去重都生效。因此 CLI 下载同样能通过渲染抓到 SPA 运行时动态加载的 chunk，而纯 httpx 是抓不到的。
@@ -180,6 +188,45 @@ python main.py --download -u urls.txt --domains example.com --fresh -o ./dump
 # SPA 站点想抓运行时 chunk：开启渲染（先确认 Playwright 内核已装）
 python main.py --download -u https://spa.example.com --domains example.com --render hybrid -o ./dump
 ```
+
+## 审计对象（服务器原始响应 vs 浏览器执行结果）
+
+这一点直接决定报告可不可信，所以明确写清楚。
+
+**抓取层不做任何 JS 执行。** 过滤器拿到的就是 HTTP 响应体的原始字节，行为等同 `curl -L`（带自己的 UA / Accept 头、跟随重定向）。HTML、JS、JSON 全部按原样送进正则与 LLM，浏览器不会介入。
+
+**渲染只负责"探路"，不参与审计内容。** 开启增强渲染后 Playwright 做两件事：
+
+- 用 CDP 记录浏览器实际请求了哪些资源，把这些 **URL** 交给抓取层重新原始抓取 —— 所以无论是动态加载的 chunk、JS 跳转后到达的页面、还是运行期才拼出地址的 AJAX 接口，都是以服务器原始字节进入审计的，节点来源标记为 `cdp:<来源页>`
+- 遍历 SPA 路由、点击、滚动、填表，目的是触发更多资源请求
+
+它**不会**把渲染后的 DOM 当作审计对象。
+
+**渲染期收集范围（`render_capture`）决定能补回多少遗漏**，两种取值：
+
+| 取值 | 收集内容 | 影响 |
+|------|----------|------|
+| `all`（默认） | 页面、接口、脚本（静态资源始终排除） | 跳转后的界面、运行期拼接的接口都能补回来 |
+| `js` | 只有脚本 | 抓取量最小，会漏掉"跳转后到了哪个界面" |
+
+实测对照（目标页用 `location.href = '/dash' + 'board'` 跳转、`fetch('/api/' + 'profile')` 取数，两个地址都只存在于运行期）：
+
+```text
+关闭渲染              → 只抓到 /runtime /dash /api/（拼接片段），跳转后界面与接口均未抓到
+渲染 + capture=js     → 同上，仍抓不到
+渲染 + capture=all    → 多抓到 /dashboard 与 /api/profile，命中两者各自的敏感信息
+```
+
+所以想让渲染真正补齐覆盖，用默认的 `all`；只关心脚本、想压低抓取量时再改 `js`。
+
+**从 JS 里挖出的路径是"另外发一次请求"，不是"执行跳转"。** 工具用静态正则（LinkFinder 风格）从 JS / 内联脚本里提取接口路径，再对每条路径单独发请求并审计响应。报告里出现你没主动访问过的页面属于设计行为，每条都能通过 `source` 字段追溯到从哪个文件挖出来的。
+
+两个必须知道的语义偏差：
+
+- **重定向会被跟随。** 抓 `/admin/` 时若服务端 302 到 `/login`，审计的是登录页的内容 —— 与 `curl -L` 一致，与不带 `-L` 的 `curl` 不同。`full.json` / `report.html` 里的 `final_url` 记录了真实落点，它和 `url` 不一致就说明发生过重定向。想只看某个 URL 的第一手响应，用 `--download` 落盘它，或把 `--depth` 设为 0 只抓种子。
+- **请求头与浏览器不同。** 工具有自己的 UA / Accept。少数站点会按 UA 返回不同内容（移动端页、反爬页），这类差异只能靠与原请求对比发现。
+
+运行时动态代码（`eval` / `new Function` 的内容）**不属于**服务器原始数据。渲染器的这两层 Hook 默认关闭：Playwright 执行 `page.evaluate` 时走同样的代码路径，一开就会把工具自己的注入（滚动、填表、提取路由）全部记成"发现"—— 实测一次扫描产生 12 条误报，数量压过真实结果。确实需要时，在页面里设 `window.__frontend_audit_hook_eval__ = true` 或 `window.__frontend_audit_hook_function__ = true` 打开。
 
 ## Web UI 用法
 
@@ -201,6 +248,68 @@ python webui.py -c config.local.yaml   # 指定配置
 - **校验 TLS 证书**：内网 / 政企 / 银行站点常用自签或私有 CA 证书，勾着这一项会整站抓不到（节点 0、下载 0），取消勾选即可正常抓取。
 
 两种模式都支持运行中改并发和深度并即时应用、暂停继续、取消。下载完成后在「文件」选项卡查看落盘清单，可导出 JSON 或 TXT，同时在输出目录写入 `_manifest.json`。
+
+### 自动登录（审计登录后才能看到的页面）
+
+需要登录才能看到的页面，未登录抓取只会拿到登录页（服务端 302 或直接返回登录表单）。报告看上去"扫完了"，其实一个登录后的接口都没碰到。勾上「自动登录」并填账号密码即可解决。
+
+- **界面**：勾选「自动登录」→ 填账号密码 → 开始。密码只随本次任务在内存中使用，不落盘、不进日志、不回传前端。
+- **命令行**：`--login-user` 与 `--login-pass` 同时给出即可；`--login-url` 可覆盖登录接口地址。
+- **配置**：`config.yaml` 的 `login` 段是默认值，界面里的改动只影响本次任务。
+
+只需填账号密码，其余自动识别：
+
+- 登录接口：从登录页 `<form action>` 推断，也可用 `login.url` 显式指定
+- 字段名：从登录页表单推断，兼容 `userName` / `passWord` / `j_username` / `account` 等非常规命名
+- CSRF / 隐藏 token：自动从页面或 Cookie 提取并随凭证提交
+- 提交方式：默认表单提交；接口收 JSON 时把 `login.method` 设为 `json`
+
+登录后**会带会话复访目标页验证**：仍被重定向到登录页、页面内容与登录前逐字节相同、或响应里出现认证失败提示，都判为失败并在日志写明原因，而不是静默继续。失败时任务照常运行，但日志会明确提示「结果不代表登录后界面」。
+
+两类无法自动化的形态会在日志里直接报出，避免白排查：**图形验证码 / 滑块**（captcha、verifyCode、geetest 等）与**前端 JS 加密密码**（JSEncrypt、RSA、SM2、md5 等）。这两种情况走下面的「采集登录态」。
+
+登录态会同时注入 HTTP 抓取层与 Playwright 渲染层（渲染层用 `add_cookies`，让页面 `document.cookie` 也能读到，SPA 路由守卫才会放行）。纯标准库实现（`urllib` + `http.cookiejar`），**离线版零依赖**，断网云桌面同样可用。
+
+```bash
+# 审计登录后的后台页面
+python main.py -u https://app.corp.local/admin/ --domains corp.local \
+  --login-user admin --login-pass 'Passw0rd!' --fresh
+
+# 下载登录后才能看到的资源
+python main.py --download -u https://app.corp.local/admin/ --domains corp.local \
+  --login-user admin --login-pass 'Passw0rd!' -o ./dump
+```
+
+### 采集登录态（登录页有验证码 / 滑块 / 短信）
+
+自动填账号密码这类形态过不去 —— 工具不做 OCR，也不该做。直接读浏览器 cookie 同样不行：Chrome 127+ 起是 App-Bound Encryption（v20），主密钥绑定浏览器可执行文件，外部进程离线解不开；调试端口也已禁止配合默认 profile 使用。界面上点「检测本机浏览器」能看到你这边的实际格式与原因。
+
+工具走的是「让浏览器自己交出 cookie」这条路，页面上三步：
+
+1. 点「打开浏览器登录」：工具用**独立 profile** 启动一个受控浏览器并打开目标地址。它与你日常那个浏览器实例完全隔离 —— 不用关掉它，也不会碰到它的数据。
+2. 在弹出的浏览器里正常登录：验证码、滑块、短信全部由你人工完成。
+3. 回来点「读取登录态」：工具通过 CDP 把会话取走（解密由浏览器自己完成，与本地加密方案无关），按当前白名单过滤后存到工具目录的 `login_state.json`。
+
+之后每次扫描自动带上这个登录态。界面会显示采集时间与 cookie 数量，超过一天会提示可能过期；换目标站重新采一次即可。
+
+命令行等价入口：
+
+```bash
+# 界面里采集过 → 直接跑，自动读 login_state.json
+python main.py -u https://app.corp.local/admin/ --domains corp.local --fresh
+
+# 也可以直接给 Cookie 字符串（浏览器 F12 → Network → 任一请求的 Cookie 头）
+python main.py -u https://app.corp.local/admin/ --domains corp.local \
+  --cookie 'JSESSIONID=xxx; oa_token=yyy'
+
+# 或指定别的状态文件
+python main.py -u https://app.corp.local/admin/ --domains corp.local \
+  --cookie-file D:\saved_state.json
+```
+
+永远的兜底：界面上的粘贴框接受 F12 复制出来的任何形态 —— `a=1; b=2`、带 `Cookie:` 前缀的整行、DevTools 表格里带制表符的多行复制，都会自动清洗并去重。
+
+采集通道同样是纯标准库（手写 WebSocket + CDP + HTTP 探测），离线版可用，云桌面里不需要装任何东西。
 
 ### 取消 / 换模式重开
 

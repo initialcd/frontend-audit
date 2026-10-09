@@ -51,17 +51,63 @@
 
       <div class="form-row">
         <label>授权扫描清单（每行一个，可只写 IP / 主机名）</label>
-        <textarea id="seeds" placeholder="192.168.1.10&#10;25.66.174.245:8080&#10;https://app.corp.local/index.html"></textarea>
+        <textarea id="seeds" placeholder="192.168.1.10&#10;10.0.0.25:8080&#10;https://app.corp.local/index.html"></textarea>
         <div class="hint">完整 URL、主机名、IP 都收；没写协议时自动按 http 与 https 各试一次；递归永远出不了下方白名单</div>
       </div>
 
       <div class="form-row">
         <label>授权域名白名单（每行一个，也支持逗号 / 顿号分隔）</label>
         <div class="row2">
-          <textarea id="domains" placeholder="corp.internal&#10;25.66.174.245&#10;example.com"></textarea>
+          <textarea id="domains" placeholder="corp.internal&#10;192.168.1.10&#10;example.com"></textarea>
           <button id="extract-domains" class="ghost" type="button">从种子提取</button>
         </div>
         <div class="hint">每个主域名（含子域）独立分组配额互不挤占；自动清洗协议/端口/大小写；未填则拒绝运行（安全约束）</div>
+      </div>
+
+      <!-- 可选自动登录：勾选后先用账号密码登一次，会话注入抓取与渲染链路 -->
+      <div class="form-row">
+        <div class="check">
+          <input type="checkbox" id="login_enabled">
+          <label for="login_enabled" style="margin:0">自动登录（登录后才能看到的页面用这个）</label>
+        </div>
+        <div class="hint">勾选后先用下面的账号密码登录一次，拿到会话再开始抓取；不勾选则完全不登录，
+          与不带此功能时完全一致</div>
+      </div>
+      <div class="form-row" id="row-login" style="display:none">
+        <div class="row2">
+          <div>
+            <label>登录账号</label>
+            <input type="text" id="login_user" autocomplete="off" placeholder="admin">
+          </div>
+          <div>
+            <label>登录密码</label>
+            <input type="password" id="login_pass" autocomplete="new-password" placeholder="密码">
+          </div>
+        </div>
+        <label style="margin-top:9px">登录接口 / 登录页（留空自动识别）</label>
+        <input type="text" id="login_url" placeholder="留空 = 用第一个种子，并从表单 action 推断提交地址">
+        <div class="hint">提交地址、用户名字段、密码字段、CSRF token 都会自动识别；登录后会带会话
+          复访目标页，确认真的登进去了才算成功，失败原因会写进日志</div>
+      </div>
+
+      <!-- 登录态：受控浏览器采集 / 手动粘贴。验证码、滑块、短信登录走这里 -->
+      <div class="form-row">
+        <label>登录态（登录页有验证码 / 滑块时用这里）</label>
+        <div class="state-box">
+          <div id="login-state-summary" class="state-line">尚未保存登录态</div>
+          <div class="btn-row">
+            <button id="grab-launch" class="ghost" type="button">打开浏览器登录</button>
+            <button id="grab-read" class="ghost" type="button">读取登录态</button>
+            <button id="grab-probe" class="ghost" type="button">检测本机浏览器</button>
+            <button id="grab-clear" class="ghost danger" type="button">清除</button>
+          </div>
+          <textarea id="cookie-paste" class="mini" placeholder="或直接粘贴 Cookie：&#10;JSESSIONID=xxxx; oa_token=yyyy"></textarea>
+          <button id="cookie-save" class="ghost" type="button">保存粘贴的登录态</button>
+          <div class="hint" id="grab-hint">
+            流程：点「打开浏览器登录」→ 在弹出的浏览器里正常登录（验证码人工输入）→ 回来点「读取登录态」。
+            用独立 profile，不影响你正在用的浏览器，也不用关掉它
+          </div>
+        </div>
       </div>
 
       <div class="form-row row2">

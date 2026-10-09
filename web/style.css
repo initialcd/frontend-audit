@@ -47,7 +47,7 @@ header h1 { margin: 0; font-size: 17px; font-weight: 600; }
 
 .form-row { margin-bottom: 14px; }
 .form-row label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 5px; }
-textarea, input[type=text], input[type=number], select {
+textarea, input[type=text], input[type=password], input[type=number], select {
   width: 100%; background: var(--panel2); border: 1px solid var(--border);
   color: var(--text); border-radius: 7px; padding: 9px 10px; font-size: 13px;
   font-family: inherit;
@@ -160,3 +160,17 @@ td { word-break: break-all; }
   border: 1px solid rgba(26, 161, 126, .35); color: #146b55;
 }
 .offline-note.warn { background: rgba(217, 119, 6, .10); border-color: rgba(217, 119, 6, .35); color: #8a4d05; }
+
+/* ---- 登录态区块 ---- */
+.state-box {
+  background: var(--panel2); border: 1px solid var(--border);
+  border-radius: 8px; padding: 10px;
+}
+.state-line {
+  font-size: 12px; color: var(--muted); line-height: 1.6;
+  margin-bottom: 8px; word-break: break-all;
+}
+.state-line.ok { color: #146b55; }
+.state-box .btn-row { margin-top: 8px; margin-bottom: 0; }
+.state-box button { padding: 6px 11px; font-size: 12px; }
+textarea.mini { min-height: 62px; font-size: 12px; margin-top: 8px; }

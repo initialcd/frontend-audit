@@ -25,6 +25,13 @@ import sys
 from pathlib import Path
 
 from core.auditor import Auditor
+from core.auth import run_login
+from core.browser_login import (
+    cookies_to_header,
+    filter_cookies,
+    grab_via_text,
+    load_state as load_login_state,
+)
 from core.config import Config
 from core.dedup import Dedup
 from core.fetcher import Fetcher
@@ -62,6 +69,17 @@ def parse_args() -> argparse.Namespace:
                    help="离线模式：不调 LLM、不连代理、渲染时阻断一切白名单外请求。"
                         "客户内网 / 云桌面等无外网环境用；结果全部来自本地正则，"
                         "并额外生成 report.html 供就地查看")
+    p.add_argument("--login-user", default=None,
+                   help="可选自动登录账号（需与 --login-pass 同时给出）；"
+                        "登录后会话注入抓取与渲染，用于审计登录后才能看到的页面")
+    p.add_argument("--login-pass", default=None, help="可选自动登录密码")
+    p.add_argument("--login-url", default=None,
+                   help="登录接口 / 登录页 URL（默认用第一个种子，并自动识别表单 action）")
+    p.add_argument("--cookie", default=None,
+                   help="直接指定 Cookie 字符串（如 'JSESSIONID=xxx; token=yyy'）；"
+                        "登录页有验证码时用这个，配合 Web UI 的「采集」或浏览器 F12 复制")
+    p.add_argument("--cookie-file", default=None,
+                   help="从保存的登录态文件读取（默认自动读工具目录下的 login_state.json）")
     p.add_argument("-v", "--verbose", action="store_true")
     return p.parse_args()
 
@@ -126,6 +144,88 @@ def apply_offline(cfg: Config, offline: bool) -> None:
     cfg.proxy.enabled = False
 
 
+def apply_saved_state(cfg: Config, cookie_text: str | None, cookie_file: str | None) -> None:
+    """登录态注入：--cookie 优先，其次读保存的登录态文件。
+
+    保存的文件由 Web UI 的「采集」（受控浏览器 + CDP）或「手动粘贴」生成。
+    验证码 / 滑块登录只能走这条路 —— 自动填账号密码过不去。
+    """
+    if cookie_text:
+        res = grab_via_text(cookie_text)
+        if res.ok:
+            cfg.scan.cookie = res.cookie_header
+            print(f"[*] 使用 --cookie 指定的登录态：{len(res.cookies)} 个 cookie")
+        else:
+            print(f"[!] --cookie 解析失败：{res.detail}", file=sys.stderr)
+        return
+
+    root = Path(__file__).resolve().parent
+    path = Path(cookie_file) if cookie_file else (root / "login_state.json")
+    if not path.is_absolute():
+        path = root / path
+    state = load_login_state(path)
+    if not state:
+        return
+
+    picked, warn = filter_cookies(state.get("cookies") or [], cfg.scope.domains)
+    if warn:
+        print("[!] " + warn, file=sys.stderr)
+    if not picked:
+        print("[!] 已保存的登录态里没有匹配白名单的 cookie → 本次不带登录态",
+              file=sys.stderr)
+        return
+    cfg.scan.cookie = cookies_to_header(picked)
+    print(f"[*] 使用已保存的登录态（{state.get('saved_at', '')} 采集，"
+          f"{len(picked)} 个 cookie 匹配白名单）：{path.name}")
+
+
+def apply_login_args(cfg: Config, args: argparse.Namespace) -> None:
+    """命令行登录参数 → cfg.login（命令行优先于 config.yaml）。"""
+    if args.login_user and args.login_pass:
+        cfg.login.enabled = True
+        cfg.login.username = args.login_user
+        cfg.login.password = args.login_pass
+        if args.login_url:
+            cfg.login.url = args.login_url
+    elif args.login_user or args.login_pass:
+        print("警告：--login-user 与 --login-pass 需要同时给出，本次跳过自动登录。",
+              file=sys.stderr)
+
+
+def apply_login(cfg: Config, seeds: list[str]) -> None:
+    """可选自动登录：成功后把会话写进 cfg.scan.cookie，抓取与渲染自动带上。
+
+    必须在 Fetcher 构造之前调用 —— Fetcher 在 __init__ 里就把 Cookie 写进请求头了。
+    不启用时直接返回，行为与没有该功能时完全一致。
+    """
+    if not cfg.login.enabled:
+        return
+    if not cfg.login.username or not cfg.login.password:
+        print("[!] 已启用自动登录，但账号或密码为空 → 跳过登录", file=sys.stderr)
+        return
+    if not seeds:
+        print("[!] 已启用自动登录，但没有种子 URL → 跳过登录", file=sys.stderr)
+        return
+
+    print(f"[*] 自动登录：以账号 {cfg.login.username} 登录 {cfg.login.url or seeds[0]} …")
+    lr = run_login(cfg, seeds[0])
+    for w in lr.warnings:
+        print("[!] " + w, file=sys.stderr)
+    if lr.ok:
+        cfg.scan.cookie = lr.cookie_header
+        print(f"[*] 自动登录成功：已获取会话（{lr.cookie_count} 个 Cookie），"
+              "后续抓取与渲染都会带上登录态")
+        print(f"    细节：{lr.detail}")
+    else:
+        print(f"[!] 自动登录失败：{lr.reason}", file=sys.stderr)
+        if lr.detail:
+            print(f"    细节：{lr.detail}", file=sys.stderr)
+        if lr.cookie_header:
+            cfg.scan.cookie = lr.cookie_header
+        print("[!] 本次仍会继续，但登录后的页面会抓到登录页/未授权内容，"
+              "结果不代表登录后界面", file=sys.stderr)
+
+
 def render_state(cfg: Config) -> str:
     """增强渲染的实际可用状态：包/内核缺失都明确讲出来，避免"以为开了"。"""
     if not cfg.scan.render_enabled or cfg.scan.render_mode == "off":
@@ -163,6 +263,7 @@ async def amain(args: argparse.Namespace) -> int:
     if args.fresh:
         purge_state(cfg)
     apply_offline(cfg, args.offline)
+    apply_login_args(cfg, args)
 
     # 安全约束：无授权白名单则拒绝运行
     if not cfg.scope.domains:
@@ -178,14 +279,18 @@ async def amain(args: argparse.Namespace) -> int:
 
     _logging(args.verbose)
 
+    # 种子先读出来：自动登录要用第一个种子当目标页，而且必须在 Fetcher 构造之前
+    # 完成 —— Fetcher 在 __init__ 里就把 Cookie 写进请求头了。
+    seeds = load_seeds(args.urls)
+    apply_saved_state(cfg, args.cookie, args.cookie_file)
+    apply_login(cfg, seeds)
+
     proxy_pool = ProxyPool(cfg)
     fetcher = Fetcher(cfg, proxy_pool)
     auditor = Auditor(cfg)
     dedup = Dedup()
     store = Store(cfg.storage.db_path)
     orch = Orchestrator(cfg, store, fetcher, auditor, dedup)
-
-    seeds = load_seeds(args.urls)
     print(f"[*] 授权域名白名单：{cfg.scope.domains}")
     print(f"[*] 种子数：{len(seeds)}，深度上限：{cfg.scan.max_depth}，"
           f"并发：{cfg.scan.concurrency}，LLM：{'开' if cfg.scan.llm_enabled else '关'}，"
@@ -207,7 +312,7 @@ async def amain(args: argparse.Namespace) -> int:
     print(f"审计发现：{summary.findings} 条，接口探测：{summary.endpoints} 个")
     print(f"LLM 调用：{summary.llm_calls} 次，失败 {summary.llm_failures} 次")
     if summary.rendered or summary.render_js_urls:
-        print(f"增强渲染：{summary.rendered} 个页面，CDP 多拦截 {summary.render_js_urls} 个 JS，"
+        print(f"增强渲染：{summary.rendered} 个页面，CDP 发现 {summary.render_js_urls} 个可抓资源，"
               f"{summary.render_route_count} 条路由")
     print(f"跳过：白名单外 {summary.skipped_scope}，重复 {summary.skipped_dup}，超预算 {summary.skipped_budget}")
     print(f"报告目录：{out}")
@@ -252,6 +357,9 @@ async def download_mode(args: argparse.Namespace) -> int:
 
     seeds = load_seeds(args.urls)
     _logging(args.verbose)
+    apply_login_args(cfg, args)
+    apply_saved_state(cfg, args.cookie, args.cookie_file)
+    apply_login(cfg, seeds)
 
     proxy_pool = ProxyPool(cfg)
     fetcher = Fetcher(cfg, proxy_pool)
@@ -281,7 +389,7 @@ async def download_mode(args: argparse.Namespace) -> int:
     print("\n===== 下载完成 =====")
     print(f"成功落盘：{summary.downloaded}，下载失败：{summary.download_failed}")
     if summary.rendered or summary.render_js_urls:
-        print(f"增强渲染：{summary.rendered} 个页面，CDP 多拦截 {summary.render_js_urls} 个 JS，"
+        print(f"增强渲染：{summary.rendered} 个页面，CDP 发现 {summary.render_js_urls} 个可抓资源，"
               f"{summary.render_route_count} 条路由")
     print(f"跳过：白名单外 {summary.skipped_scope}，重复 {summary.skipped_dup}，超预算 {summary.skipped_budget}")
     print(f"输出目录：{output_dir}")
