@@ -64,6 +64,22 @@ def _esc(s: str) -> str:
     return str(s or "").replace("|", "\\|").replace("\n", " ")
 
 
+def _cell(s: str, limit: int) -> str:
+    """Markdown 单元格截断：超长时补省略号，让读者能区分"值本身短"与"被截断"。
+
+    原先直接 [:80]，被截断的密钥/URL 与短值在报告里无法区分，
+    复核时容易误判为误报。同时避免截断点落在反斜杠之后与后续 `|` 组成转义。
+    """
+    t = _esc(s)
+    if len(t) <= limit:
+        return t
+    keep = limit - 1
+    cut = t[:keep]
+    # 不让结尾的反斜杠与后面的 `…`/`|` 粘连成意外转义
+    cut = cut.rstrip("\\")
+    return f"{cut}…"
+
+
 _HTML_CSS = """
 :root{--bg:#f5f6f8;--panel:#fff;--bd:#d8dce4;--tx:#1c2230;--mu:#657085;
 --crit:#c62b47;--high:#c26a05;--med:#8d5b00;--low:#2a63c4;--ok:#12866a}
@@ -260,10 +276,9 @@ def _render_markdown(cfg, summary, stats, findings, endpoints, urls) -> str:
     else:
         lines += ["| 级别 | 类型 | 值 | 来源 | 置信度 | 理由 |", "|---|---|---|---|---|---|"]
         for f in sorted(findings, key=lambda x: SEVERITY_ORDER.get(x.get("severity"), 9)):
-            value = _esc(f.get("value"))[:80]
             lines.append(
-                f"| {f.get('severity')} | {_esc(f.get('ftype'))} | {value} | "
-                f"{_esc(f.get('source_url'))[:60]} | {f.get('confidence')} | {_esc(f.get('reason'))[:40]} |"
+                f"| {f.get('severity')} | {_esc(f.get('ftype'))} | {_cell(f.get('value'), 80)} | "
+                f"{_cell(f.get('source_url'), 60)} | {f.get('confidence')} | {_cell(f.get('reason'), 40)} |"
             )
         lines.append("")
     lines += [
@@ -282,8 +297,8 @@ def _render_markdown(cfg, summary, stats, findings, endpoints, urls) -> str:
             row["cors"] = e.get("cors") or ""
         for url, row in by_url.items():
             lines.append(
-                f"| {_esc(url)[:80]} | {status_by_url.get(url, '-')} | {row.get('OPTIONS', '-')} | "
-                f"{row.get('POST', '-')} | {_esc(row.get('cors', ''))[:30]} |"
+                f"| {_cell(url, 80)} | {status_by_url.get(url, '-')} | {row.get('OPTIONS', '-')} | "
+                f"{row.get('POST', '-')} | {_cell(row.get('cors', ''), 30)} |"
             )
     lines += [
         "",
@@ -294,7 +309,7 @@ def _render_markdown(cfg, summary, stats, findings, endpoints, urls) -> str:
     ]
     for u in urls:
         lines.append(
-            f"| {_esc(u.get('url'))[:80]} | {u.get('status')} | {_esc(u.get('kind'))} | "
+            f"| {_cell(u.get('url'), 80)} | {u.get('status')} | {_esc(u.get('kind'))} | "
             f"{u.get('size')} | {u.get('depth')} |"
         )
     lines.append("")

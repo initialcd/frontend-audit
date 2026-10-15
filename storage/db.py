@@ -33,6 +33,9 @@ CREATE INDEX IF NOT EXISTS idx_findings_severity ON findings(severity);
 CREATE INDEX IF NOT EXISTS idx_endpoints_url ON endpoints(url);
 """
 
+# hash_mode：标识 content_hash 的用途（audit=已送 LLM / download=已落盘）。
+# 旧库没有这一列，启动时补上；默认 'audit' 让历史记录行为向后兼容。
+_ALTER_URLS = "ALTER TABLE urls ADD COLUMN hash_mode TEXT NOT NULL DEFAULT 'audit'"
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -44,7 +47,14 @@ class Store:
         self.conn = sqlite3.connect(str(self.path), check_same_thread=False)
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript(SCHEMA)
+        self._migrate_hash_mode()
         self._lock = asyncio.Lock()
+
+    def _migrate_hash_mode(self) -> None:
+        """旧库补 hash_mode 列（无该列时 ALTER，已存在则跳过）。"""
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(urls)").fetchall()}
+        if "hash_mode" not in cols:
+            self.conn.execute(_ALTER_URLS)
 
     async def _run(self, fn, *args):
         async with self._lock:
@@ -52,10 +62,12 @@ class Store:
 
     # ---------- urls ----------
     def _insert_url(self, row: dict) -> None:
+        row.setdefault("hash_mode", "audit")
         with self.conn:
             self.conn.execute(
                 "INSERT OR REPLACE INTO urls VALUES "
-                "(:url_hash,:url,:final_url,:status,:content_type,:size,:depth,:kind,:source,:content_hash,:probed_at)",
+                "(:url_hash,:url,:final_url,:status,:content_type,:size,:depth,"
+                ":kind,:source,:content_hash,:probed_at,:hash_mode)",
                 row,
             )
 
@@ -70,14 +82,23 @@ class Store:
     async def load_seen_urls(self) -> set[str]:
         return await self._run(self._load_seen_urls)
 
-    def _load_seen_content_hashes(self) -> set[str]:
+    def _load_content_hashes(self, mode: str) -> set[str]:
+        # download 模式落盘与 audit 模式送 LLM 的内容哈希必须分开取回，
+        # 否则下载记录会被当成"已审计"，导致重扫时该文件不再送 LLM。
         cur = self.conn.execute(
-            "SELECT DISTINCT content_hash FROM urls WHERE content_hash IS NOT NULL AND content_hash != ''"
+            "SELECT DISTINCT content_hash FROM urls "
+            "WHERE content_hash IS NOT NULL AND content_hash != '' AND hash_mode = ?",
+            (mode,),
         )
         return {r[0] for r in cur.fetchall()}
 
     async def load_seen_content_hashes(self) -> set[str]:
-        return await self._run(self._load_seen_content_hashes)
+        """审计用途的内容哈希（hash_mode='audit'）。"""
+        return await self._run(self._load_content_hashes, "audit")
+
+    async def load_downloaded_hashes(self) -> set[str]:
+        """下载用途的内容哈希（hash_mode='download'）。"""
+        return await self._run(self._load_content_hashes, "download")
 
     # ---------- endpoints ----------
     def _insert_endpoint(self, row: dict) -> None:

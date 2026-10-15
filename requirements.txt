@@ -1,4 +1,8 @@
-httpx>=0.27.0
+# httpx 0.28 起为破坏性变更：AsyncClient 的 get/stream/request 移除了
+# proxies/proxy 参数，代理只能在构造 client 时指定；.limits/.verify 也不再作为
+# 实例属性暴露。0.27 与 0.28 API 互不兼容，故用闭区间锁定已验证版本，
+# 升级前须核对 core/fetcher.py、core/method_prober.py、core/proxy_pool.py 三处。
+httpx>=0.28.1,<0.29
 pydantic>=2.7.0
 PyYAML>=6.0.1
 # 可选：SPA 空壳兜底渲染（不装也能跑，只是抓不到动态加载的 JS）

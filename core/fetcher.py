@@ -19,7 +19,7 @@ import httpx
 
 from core.config import Config
 from core.normalizer import host_of
-from core.proxy_pool import ProxyPool
+from core.proxy_pool import ProxyPool, build_proxied_client
 
 logger = logging.getLogger(__name__)
 
@@ -72,13 +72,17 @@ class RateLimiter:
         async with self._lock:
             now = loop.time()
             t = max(now, self._next.get(domain, now))
-            self._next[domain] = t + interval
+            # 抖动作用在"下一次可发时刻"上，而不是缩放本次睡眠量。
+            # 若只缩放 sleep(delay * j)：负抖动会让请求早于 qps 上限发出
+            # （等于突破限速），且 _next 仍按固定 interval 推进，连续请求的
+            # 间隔反而被压得更规整，与"打散节律"的目标相反。
+            # 这里让 _next 直接吸收抖动：本域节奏被打散，且任何情况下
+            # 相邻两次请求都不会小于 (1-jitter)*interval。
+            jittered = interval * (1.0 + random.uniform(-self.jitter, self.jitter))
+            self._next[domain] = t + jittered
             delay = t - now
         if delay > 0:
-            # 抖动：实际等待时间按 ±jitter 比例随机化，把固定间隔打散为
-            # 不规则节奏，降低被 WAF 按固定节拍识别为"自动化工具"的概率。
-            j = 1.0 + random.uniform(-self.jitter, self.jitter)
-            await asyncio.sleep(max(0.0, delay * j))
+            await asyncio.sleep(delay)
 
 
 class Fetcher:
@@ -89,6 +93,9 @@ class Fetcher:
         verify = cfg.scan.verify_tls
         if verify is True:
             verify = _default_ssl_context()
+        # httpx 0.28 的 AsyncClient 不暴露 verify/limits 实例属性，
+        # 构造代理 client 时需要显式带回，因此这里留存原始值。
+        self._verify = verify
         self.client = httpx.AsyncClient(
             timeout=cfg.scan.timeout,
             follow_redirects=True,
@@ -107,6 +114,13 @@ class Fetcher:
             # 连接池上限给足余量：运行时并发最高可调到 500，加上接口探测的半并发，
             # 避免"提高并发却被连接池卡住"。
             limits=httpx.Limits(max_connections=max(cfg.scan.concurrency * 2, 1000)),
+            # 强制不信任环境变量代理。httpx 默认 trust_env=True 会读
+            # HTTP_PROXY/HTTPS_PROXY/ALL_PROXY：一旦宿主机设了系统代理，
+            # 连 http://127.0.0.1:1/ 这类不可达目标都会由系统代理代答，
+            # 返回 HTTP 502 而不是 ConnectError，"目标不可达"的判断随之
+            # 失真（表现为接口探测结果一片 502、失败计数异常偏高）。
+            # 本工具代理一律走 ProxyPool 显式指定，与环境变量无关。
+            trust_env=False,
         )
 
     async def close(self) -> None:
@@ -128,6 +142,10 @@ class Fetcher:
 
     async def fetch(self, url: str) -> FetchResult:
         domain = host_of(url) or url
+        # 记住最后一次失败的真实原因：原先 error 恒为 "max retries exceeded"，
+        # 而真实异常只写进 debug 日志。于是连接被拒绝、TLS 握手失败、
+        # 代理失败在报告里长得一模一样，用户无法判断目标到底怎么了。
+        last_reason = ""
         for attempt in range(self.cfg.retries + 1):
             if attempt:
                 await asyncio.sleep(min(2 ** attempt, 8))
@@ -136,20 +154,47 @@ class Fetcher:
             try:
                 result = await self._once(url, options)
                 if result.status == 0:
+                    # 走到这里说明「发出了请求却没拿到可用响应」。
+                    # FetchResult 只有 status 字段，此处直接引用它。
+                    last_reason = f"status={result.status}"
+                    if result.error:
+                        last_reason += f" {result.error}"
+                    if result.content_type:
+                        last_reason += f" ({result.content_type})"
                     await self.proxy_pool.report_failure()
                     continue
                 return result
             except Exception as exc:  # noqa: BLE001
+                last_reason = f"{type(exc).__name__}: {exc}"
                 logger.debug("请求失败 %s（第 %d 次）：%s", url, attempt + 1, exc)
                 await self.proxy_pool.report_failure()
-        return FetchResult(url=url, error="max retries exceeded")
+        err = FetchResult(url=url, error="max retries exceeded")
+        if last_reason:
+            # 把真实原因缀在通用描述后，读日志/看 UI 都能直接判断
+            err.error = f"max retries exceeded（{last_reason}）"
+        return err
 
     async def _once(self, url: str, options: dict) -> FetchResult:
         # 硬上限：仅用于防止超大响应（如几百 MB 视频流）拖垮内存。
         # 现代前端打包产物（webpack bundle 5-10MB）远低于此上限，会完整读取，
         # 交给 prefilter 阶段按 chunk_scan_kb 分段扫描，不再整体丢弃。
         limit = self.cfg.max_body_kb * 1024
-        async with self.client.stream("GET", url, **options) as resp:
+        # httpx 0.28 起单请求方法不再接受代理参数；需要代理时按需构造一次性
+        # client（未命中代理时仍用共享 client，保持连接复用）。
+        if options:
+            client = build_proxied_client(
+                self.client, options.get("proxy", ""),
+                max_connections=max(self.cfg.concurrency * 2, 1000),
+                verify=self._verify,
+            )
+            try:
+                return await self._stream_once(client, url, limit)
+            finally:
+                await client.aclose()
+        return await self._stream_once(self.client, url, limit)
+
+    async def _stream_once(self, client: httpx.AsyncClient, url: str, limit: int) -> FetchResult:
+        async with client.stream("GET", url) as resp:
             fr = FetchResult(
                 url=url,
                 final_url=str(resp.url),

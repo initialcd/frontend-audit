@@ -101,6 +101,9 @@ class ScanState:
         self.params: dict = {}
         self.mode = mode       # audit | download
         self.started_monotonic = 0.0
+        # 进度峰值：递归发现新节点会让 done/total 回退，进度条因此倒退。
+        # 缓存历史最大值保证进度单调不减，直到任务结束归 100。
+        self._progress_peak = 0.0
         self.summary: dict = {}
         self.logs: deque = deque(maxlen=400)
         self.findings: list = []
@@ -147,7 +150,12 @@ class ScanState:
         if self.status == "done":
             s["progress"] = 100.0
         elif known > 0:
-            s["progress"] = round(done / known * 100.0, 1)
+            # 递归发现会让 queued 持续增长，done/(done+queued) 因此可能回退，
+            # 前端进度条来回跳，用户无法判断是否卡死。进度单调不减：
+            # 只缓存历史最大值，除非任务明确结束（归 100）。
+            cur = round(done / known * 100.0, 1)
+            s["progress"] = max(cur, self._progress_peak)
+            self._progress_peak = s["progress"]
         else:
             s["progress"] = 0.0
         s["status"] = self.status

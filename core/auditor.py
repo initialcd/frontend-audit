@@ -115,11 +115,14 @@ class Auditor:
                 raw = _extract_json(content, reasoning)
                 if not raw:
                     last_error = (
-                        f"未返回可解析的 JSON（finish_reason={choice.get('finish_reason')}，"
+                        f"未返回含 findings/endpoints 的可解析 JSON"
+                        f"（finish_reason={choice.get('finish_reason')}，"
                         f"content {len(content)} 字符，reasoning {len(reasoning)} 字符）"
                     )
                     if choice.get("finish_reason") == "length":
                         last_error += "；输出被截断，可调大 deepseek.max_tokens"
+                    elif reasoning and not content:
+                        last_error += "；正文为空且思维链里没有审计结构 JSON"
                     break
                 return _coerce(json.loads(raw))
             except (httpx.HTTPError, json.JSONDecodeError, KeyError, ValueError) as exc:
@@ -142,14 +145,20 @@ def _extract_json(content: str, reasoning: str = "") -> str:
 
     部分服务端/模型（尤其是带思维链的）会先输出 reasoning_content，正文 content
     可能为空或被截断；此时从推理内容里回退提取第一个完整 JSON 对象，避免整条结果作废。
+
+    回退有严格前提：只接受**含 findings 或 endpoints 键**的 JSON 对象。
+    模型在思维链里会频繁构造中间 JSON（如 {"analysis": ...}），若不设门槛，
+    找到的第一个可解析 JSON 往往是过程数据而非最终结论，会被静默当成
+    审计结果，产出空 findings 且不报错。
     """
     for text in (content, reasoning):
         if not text or not text.strip():
             continue
         candidate = _strip_fences(text.strip())
         try:
-            json.loads(candidate)
-            return candidate
+            data = json.loads(candidate)
+            if _is_audit_payload(data):
+                return candidate
         except json.JSONDecodeError:
             pass
         start = candidate.find("{")
@@ -164,9 +173,21 @@ def _extract_json(content: str, reasoning: str = "") -> str:
                     if depth == 0:
                         block = candidate[start:i + 1]
                         try:
-                            json.loads(block)
-                            return block
+                            data = json.loads(block)
+                            if _is_audit_payload(data):
+                                return block
                         except json.JSONDecodeError:
                             break
             start = candidate.find("{", start + 1)
     return ""
+
+
+def _is_audit_payload(data: object) -> bool:
+    """判定解析结果是否是审计结论而非思维链中间产物。
+
+    审计结果必须至少含 findings / endpoints 之一。思维链里的中间 JSON
+    通常是 {"analysis": ...}、{"step": ...} 这类结构，据此排除。
+    """
+    if not isinstance(data, dict):
+        return False
+    return "findings" in data or "endpoints" in data

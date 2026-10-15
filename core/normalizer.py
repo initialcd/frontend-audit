@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
+from urllib.parse import urljoin, urlparse, urlunparse
 
 # 域名输入允许的分隔符：半角逗号、全角逗号、顿号、分号、换行、空白
 _DOMAIN_SPLIT_RE = re.compile(r"[,，、;；\s]+")
@@ -65,12 +65,36 @@ def _bracket_ipv6(s: str) -> str:
     return authority + (sep + rest if sep else "")
 
 
+# 合法主机名/IP：标签以字母数字开头结尾，中间允许字母数字与连字符，
+# 或 IPv4 点分十进制。用于在种子展开前拦截 "not a path at all!!" 这类
+# 误输入，避免把带空格/标点的字符串拼成 URL 后进入抓取队列。
+_HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$", re.I)
+_IPV4_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
+
+
+def _valid_host(host: str) -> bool:
+    """判断 host 段是否是"像域名或 IP"的形态。
+
+    放行：example.com、sub.example.com、10.0.0.1、a-b.test、
+          单标签主机名（内网机器名的常见形态，如 `host`）。
+    拦截：含空格/标点/中文的误输入、空 host、空标签（`a..b`）、超长标签。
+    """
+    if not host or len(host) > 253:
+        return False
+    # urlparse().hostname 会剥掉 IPv6 的方括号，这里按"含冒号即 IPv6"判定
+    if ":" in host:
+        return True
+    if _IPV4_RE.match(host):
+        return all(0 <= int(p) <= 255 for p in host.split("."))
+    labels = host.split(".")
+    return all(_HOST_LABEL_RE.match(lbl) for lbl in labels)
+
+
 def expand_seed(raw: str) -> list[str]:
     """把用户输入的一条种子展开成可直接抓取的 URL 列表。
 
     用户经常只写主机名或 IP（内网扫描的常态），不该强迫他补协议：
-    - 写了 http:// 或 https://：原样一条；
-    - 写了其它协议（ftp:// 等）：丢弃；
+    - 写了 http:// 或 https://：原样一条（host 段仍需合法）；
     - 只写主机/IP，端口 443 补 https、80 补 http；
     - 其它端口或没写端口：http 与 https 各来一条，一次试全，用户不必猜目标协议。
 
@@ -83,7 +107,12 @@ def expand_seed(raw: str) -> list[str]:
         return []
     low = s.lower()
     if low.startswith(("http://", "https://")):
-        return [s]
+        # 已带协议：仍需校验 host 段，挡掉 "http://not a path at all!!" 这类输入
+        try:
+            host = (urlparse(s).hostname or "").lower()
+        except ValueError:
+            return []
+        return [s] if _valid_host(host) else []
     if "://" in s:
         return []
     s = s.lstrip("/")          # 兼容 //host/path 这种协议相对写法
@@ -91,9 +120,15 @@ def expand_seed(raw: str) -> list[str]:
         return []
     s = _bracket_ipv6(s)
     try:
-        port = urlparse("//" + s).port
+        parsed = urlparse("//" + s)
+        port = parsed.port
+        # urlparse 已正确处理 IPv6 方括号与 userinfo，直接取 hostname 校验，
+        # 避免手工 split(":") 把 [2001:db8::1]:8080 切坏。
+        bare = (parsed.hostname or "").lower()
     except ValueError:
-        return ["http://" + s]
+        return []
+    if not _valid_host(bare):
+        return []
     if port == 443:
         return ["https://" + s]
     if port == 80:
@@ -103,7 +138,14 @@ def expand_seed(raw: str) -> list[str]:
 
 def normalize_url(url: str) -> str:
     """规范化 URL：scheme/host 小写、去默认端口、去 fragment、
-    路径连续斜杠折叠、query 参数排序。"""
+    路径连续斜杠折叠、query 参数排序。
+
+    query 排序刻意**不经过 urlencode 重新编码**：直接对原始查询串按 `&` 切分
+    后排序再拼回。若用 parse_qsl + urlencode，会把 `?a` 补成 `?a=`（无值键
+    语义改变）、把 `x[a]` 转义为 `x%5Ba%5D`（PHP/Python 数组参数被破坏）、
+    并把参数值里的 URL 整体编码一次。这些改写会让同一资源因服务端参数风格
+    差异而得到不同指纹，直接影响 url_hash 去重与断点续跑的正确性。
+    """
     url = url.strip()
     try:
         u = urlparse(url)
@@ -123,7 +165,12 @@ def normalize_url(url: str) -> str:
     path = u.path or "/"
     while "//" in path:
         path = path.replace("//", "/")
-    query = urlencode(sorted(parse_qsl(u.query, keep_blank_values=True)))
+    # 按原始键值对排序，保留转义形态与"无值键"写法
+    pairs = u.query.split("&")
+    if len(pairs) > 1:
+        query = "&".join(sorted(p for p in pairs if p != ""))
+    else:
+        query = u.query
     return urlunparse((scheme, netloc, path, u.params, query, ""))
 
 

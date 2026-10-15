@@ -59,6 +59,9 @@ class Summary:
     json: int = 0
     findings: int = 0
     endpoints: int = 0
+    # 接口探测异常跳过的次数。原先 _handle_endpoint 无隔离，异常冒泡到 worker
+    # 兜底后 ep_hash 已标记 dedup 不回滚，重跑也不再探，状态永久缺失。
+    endpoint_failures: int = 0
     llm_calls: int = 0
     llm_failures: int = 0
     rendered: int = 0
@@ -71,6 +74,7 @@ class Summary:
     skipped_budget: int = 0
     downloaded: int = 0          # 纯下载模式：成功落盘的文件数
     download_failed: int = 0     # 纯下载模式：下载失败的节点数
+    fetch_failures: int = 0      # 抓取阶段失败节点数（含下载模式的不可达目标）
 
 
 class Orchestrator:
@@ -240,18 +244,25 @@ class Orchestrator:
     async def _save_to_disk(self, fr, kind: str) -> None:
         """纯下载模式落盘。内容哈希去重：不同 query 的相同内容只写一次。"""
         ch = content_hash(fr.body)
-        if self.dedup.seen_content(ch):
+        if self.dedup.seen_downloaded(ch):
             self.summary.skipped_dup += 1
             return
-        self.dedup.mark_content(ch)
+        self.dedup.mark_downloaded(ch)
         try:
             filepath = self._url_to_filepath(fr.final_url, self.download_dir, fr.content_type)
         except ValueError as exc:
             logger.warning("跳过非法路径 %s：%s", fr.url, exc)
             self.summary.skipped_scope += 1
             return
-        filepath.parent.mkdir(parents=True, exist_ok=True)
-        filepath.write_bytes(fr.body)
+        try:
+            filepath.parent.mkdir(parents=True, exist_ok=True)
+            filepath.write_bytes(fr.body)
+        except OSError as exc:
+            # 原先落盘异常会一路冒泡到 _worker 的兜底 except，节点记失败，
+            # 但 download_failed 从未累加，用户看到的一直是"失败 0"。
+            self.summary.download_failed += 1
+            logger.warning("落盘失败 %s：%s", fr.url, exc)
+            return
         async with self._dl_lock:
             self.summary.downloaded += 1
             n = self.summary.downloaded
@@ -290,9 +301,16 @@ class Orchestrator:
         self._workers = []
         seen = await self.store.load_seen_urls()
         self.dedup.seen_urls |= seen
-        # 内容哈希也跨轮加载：相同内容不再重复写盘 / 不再重复送 LLM
-        contents = await self.store.load_seen_content_hashes()
-        self.dedup.audited_contents |= contents
+        # 断点续跑：URL 与内容哈希分别按用途加载。
+        # 审计与下载的内容哈希刻意分开——否则下载模式落盘的记录会在下一轮
+        # 审计模式被当成"已审计"，导致该文件不再送 LLM，静默漏报。
+        if self.download_only:
+            downloaded = await self.store.load_downloaded_hashes()
+            self.dedup.downloaded_contents |= downloaded
+            contents: set[str] = set()
+        else:
+            contents = await self.store.load_seen_content_hashes()
+            self.dedup.audited_contents |= contents
         if seen or contents:
             logger.info("断点续跑：已加载 %d 条历史 URL、%d 条内容哈希记录",
                         len(seen), len(contents))
@@ -392,13 +410,31 @@ class Orchestrator:
         fr = await self.fetcher.fetch(url)
         kind = self.fetcher.classify(fr)
         ch = content_hash(fr.body) if fr.body else ""
+        if fr.status == 0 or fr.body is None:
+            # 下载模式要把不可达节点计进失败数：原先 download_failed 恒为 0，
+            # 用户无法从输出判断目标是否大面积抓不到。
+            if self.download_only:
+                self.summary.download_failed += 1
+            self.summary.fetch_failures += 1
+            logger.debug("抓取失败 %s：%s", url, fr.error or "no body")
+            # 失败节点也必须落库。原先这里直接 return，url_hash 从未写进 urls
+            # 表，断点续跑时 load_seen_urls 取不到它，下一轮会重新入队重抓，
+            # 失败重试机制形同虚设（配额被同一批坏 URL 反复消耗）。
+            await self.store.save_url({
+                "url_hash": url_hash(url), "url": url, "final_url": url,
+                "status": 0, "content_type": fr.content_type or "", "size": 0,
+                "depth": depth, "kind": "empty", "source": source,
+                "content_hash": "", "hash_mode": "audit",
+            })
+            return
         await self.store.save_url({
             "url_hash": url_hash(url), "url": url, "final_url": fr.final_url,
             "status": fr.status, "content_type": fr.content_type, "size": fr.size,
             "depth": depth, "kind": kind, "source": source, "content_hash": ch,
+            # 内容哈希按用途打标：下载模式落盘与审计送 LLM 分开，
+            # 避免跨轮次断点续跑时下载记录被误判为"已审计"而跳过 LLM。
+            "hash_mode": "download" if self.download_only else "audit",
         })
-        if fr.status == 0 or fr.body is None:
-            return
         self.summary.fetched += 1
 
         # ===== 纯下载模式：只落盘 + 递归，跳过全部审计环节 =====
@@ -491,11 +527,21 @@ class Orchestrator:
         if rr.error and not rr.js_urls:
             self.summary.render_failures += 1
             logger.warning("渲染失败：%s", rr.error)
-        # CDP 拦截到的 JS URL：入队继续抓取（下载模式下即落盘）
+        # CDP 拦截到的 URL：入队继续抓取（下载模式下即落盘）。
+        # capture="all"（默认）会把 HTML 页面与 JSON 接口也收进来，若全部
+        # 无差别入队，渲染一个后台页就会把该页所有 XHR 接口再抓一遍，
+        # 直接耗尽 max_nodes_per_domain / max_total_nodes，挤占真正需要
+        # 审计的 JS。这里只对 html/js/json 三类递归，其它（接口、静态资源）
+        # 交给接口探测路径，不占用抓取预算。
         self.summary.render_js_urls += len(rr.js_urls)
         for js_url in rr.js_urls:
-            if depth + 1 <= self.cfg.scan.max_depth:
-                await self._enqueue(js_url, depth + 1, f"cdp:{fr.url}")
+            if depth + 1 > self.cfg.scan.max_depth:
+                continue
+            suffix = js_url.split("?")[0].split("#")[0].lower()
+            if not (suffix.endswith((".js", ".mjs", ".html", ".htm", ".json"))
+                    or suffix.endswith("/")):
+                continue
+            await self._enqueue(js_url, depth + 1, f"cdp:{fr.url}")
         self.summary.render_route_count += len(rr.routes)
         if not audit:
             return
@@ -618,15 +664,24 @@ class Orchestrator:
             return
         ep_hash = url_hash(canonical)
         # 1) 多方法探测（OPTIONS/POST；GET 状态由抓取阶段记录）
+        #    整段隔离异常：probe 已自行吞掉单次请求失败，但 store 写库 / 结果
+        #    构造仍可能抛。原先异常会冒泡到 _worker 兜底，该节点被记为失败，
+        #    而 ep_hash 已标记进 dedup、不会回滚——重跑也再不探这个接口，
+        #    OPTIONS/POST 状态永久缺失。这里降级为跳过记录并继续入队。
         if not self.dedup.seen_endpoint(ep_hash):
             self.dedup.mark_endpoint(ep_hash)
-            results = await self.method_prober.probe(canonical)
-            for r in results:
-                await self.store.save_endpoint({
-                    "ep_hash": ep_hash, "method": r.method, "url": canonical,
-                    "source": source, "status": r.status, "allow": r.allow, "cors": r.cors,
-                })
-            self.summary.endpoints += 1
+            try:
+                results = await self.method_prober.probe(canonical)
+                for r in results:
+                    await self.store.save_endpoint({
+                        "ep_hash": ep_hash, "method": r.method, "url": canonical,
+                        "source": source, "status": r.status, "allow": r.allow,
+                        "cors": r.cors,
+                    })
+                self.summary.endpoints += 1
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("接口探测异常 %s：%s", canonical, exc)
+                self.summary.endpoint_failures += 1
         # 2) 递归抓取该路径（返回 HTML/JS 则继续审计）
         if depth + 1 <= self.cfg.scan.max_depth:
             await self._enqueue(canonical, depth + 1, source)
