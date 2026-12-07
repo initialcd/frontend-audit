@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass, field
 
@@ -234,7 +235,10 @@ VERSION_PATTERNS: list[tuple[str, re.Pattern]] = [
     # 5) URL 查询参数：?v=3.6.0、?version=1.2、?ver=2.0
     (
         "query_param",
-        re.compile(r"""(?i)[?&](?:v|ver|version)=v?(\d+(?:\.\d+){0,3})"""),
+        # 只要求点分版本号。`?v=0810001` 这类纯数字是构建号/缓存击穿参数，任何前端
+        # 资源链接上都长这样，报出来是纯粹的噪音——实测真实样本里它贡献了 2 条误报，
+        # 而它连"版本泄露"都算不上。
+        re.compile(r"""(?i)[?&](?:v|ver|version)=v?(\d+\.\d+(?:\.\d+){0,2})"""),
     ),
     # 6) 库版权注释：/*! jQuery v3.6.0 | ... */
     (
@@ -257,6 +261,23 @@ class LocalFinding:
     context: str
     confidence: float
     reason: str = ""
+    # 产生这条发现的规则标识（secret.aws_ak / version.lib_fingerprint /
+    # cms.dependency_file.a1b2c3d4）。ftype 是分类，rule_id 是规则：
+    # 评估误报率时必须精确到规则，否则 7 条 version 规则的误报会被混成一个数字。
+    rule_id: str = ""
+    # 语义确认结论。suppressed=True 表示 AST 判定它处在版本号一类无害上下文，
+    # 不再进报告，但仍写入数据库（suppressed 列），以便事后核对过滤器有没有误杀。
+    suppressed: bool = False
+    suppressed_note: str = ""
+
+
+def _stable_rule_id(prefix: str, raw: str) -> str:
+    """为没有显式命名常量的规则生成稳定 id。
+
+    只用 sha1 前 8 位：内置 hash() 在不同进程间加了随机盐，结果不可复现，
+    会让"同一份报告隔天重跑得到不同 rule_id"，直接毁掉跨批次对比。
+    """
+    return f"{prefix}.{hashlib.sha1(raw.encode('utf-8')).hexdigest()[:8]}"
 
 
 @dataclass
@@ -267,6 +288,44 @@ class PrefilterResult:
     source_map: str = ""
     findings: list[LocalFinding] = field(default_factory=list)
     snippets: str = ""
+
+
+# 泛化规则：匹配形状宽、命中率高。只要同一个值已经被形状规则命中，它们再记一笔
+# 就只是重复计数——实测一个 AKIA 值会被 aws_ak / bearer_token / generic_secret
+# 同时抓到，报出 7 条，precision 被直接除以七。
+_GENERIC_SECRET_RULES = frozenset({"generic_secret", "bearer_token", "hash_token"})
+
+
+def _rule_specificity(rule_id: str) -> int:
+    """规则具体性，数字越大越具体。用于同值多规则命中时挑一条保留。"""
+    rid = str(rule_id or "")
+    if not rid.startswith("secret."):
+        return 1
+    return 0 if rid[len("secret."):] in _GENERIC_SECRET_RULES else 2
+
+
+def dedupe_findings(findings: list[LocalFinding]) -> list[LocalFinding]:
+    """同一来源内，同值只保留最具体的那条规则。
+
+    泛化规则的意义是兜住形状规则漏掉的场景，不是给已经命中过的值再记一笔。
+    保留顺序不变，被更具体规则取代的位置直接丢弃。
+    """
+    best: dict[str, int] = {}
+    keep: list[LocalFinding | None] = list(findings)
+    for i, f in enumerate(findings):
+        value = f.value or ""
+        if not value:
+            continue
+        j = best.get(value)
+        if j is None:
+            best[value] = i
+            continue
+        if _rule_specificity(f.rule_id) > _rule_specificity(findings[j].rule_id):
+            best[value] = i
+            keep[j] = None
+        else:
+            keep[i] = None
+    return [f for f in keep if f is not None]
 
 
 def decode(data: bytes) -> str:
@@ -339,7 +398,8 @@ def _scan_segment(
                 continue
             conf = 0.9 if name in ("generic_secret", "jwt") else 0.95
             findings.append(LocalFinding(
-                name, severity, value, _context(text, start, end, context), conf, "本地正则命中"
+                name, severity, value, _context(text, start, end, context), conf, "本地正则命中",
+                rule_id=f"secret.{name}",
             ))
             hits.append((start, end))
     for name, pattern in VERSION_PATTERNS:
@@ -347,7 +407,8 @@ def _scan_segment(
             if skip_start is not None and start >= skip_start:
                 continue
             findings.append(LocalFinding(
-                "version", "low", value, _context(text, start, end, context), 0.7, name
+                "version", "low", value, _context(text, start, end, context), 0.7, name,
+                rule_id=f"version.{name}",
             ))
             hits.append((start, end))
     return findings, hits
@@ -462,6 +523,7 @@ def analyze_url_for_cms_findings(url: str) -> list[LocalFinding]:
                 context=f"URL 路径匹配: {path}",
                 confidence=0.9,
                 reason=reason,
+                rule_id=_stable_rule_id(f"cms.{ftype}", pattern),
             ))
     return findings
 
@@ -514,6 +576,7 @@ def detect_source_code_exposure(
                 f"响应包含 PHP 源码特征 ({', '.join(php_hits[:3])})，"
                 f"但 Content-Type 为 {content_type}，疑似 nginx 配置错误导致源码泄露"
             ),
+            rule_id="source.php_signature.multi",
         ))
     elif matched_signatures:
         # 只有 1 个特征，低置信度
@@ -530,6 +593,7 @@ def detect_source_code_exposure(
             context=f"Content-Type: {content_type} | 特征: {', '.join(matched_signatures)}",
             confidence=0.6,
             reason=f"响应包含代码特征 ({', '.join(matched_signatures)})，可能为源码泄露",
+            rule_id="source.php_signature.single",
         ))
 
     return findings
@@ -562,6 +626,7 @@ def detect_json_config_secrets(text: str) -> list[LocalFinding]:
                 context=m.group(0)[:200],
                 confidence=0.8,
                 reason=f"JSON 配置块中安全相关字段 '{key}' 泄露哈希值，可能用于会话伪造或权限绕过",
+                rule_id="config.hash_leak",
             ))
     return findings
 
@@ -622,5 +687,6 @@ def detect_signature_mechanism(text: str, context: int = 120) -> list[LocalFindi
             context=ctx_text[:300],
             confidence=0.85,
             reason="".join(reason_parts),
+            rule_id="signature.mechanism",
         ))
     return findings

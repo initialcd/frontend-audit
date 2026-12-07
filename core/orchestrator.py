@@ -21,6 +21,7 @@ from core.dedup import Dedup
 from core.fetcher import Fetcher
 from core.method_prober import MethodProber
 from core.normalizer import (
+    classify_path,
     content_hash,
     host_of,
     is_in_scope,
@@ -33,6 +34,7 @@ from core.normalizer import (
 from core.prefilter import (
     PrefilterResult,
     decode,
+    dedupe_findings,
     detect_json_config_secrets,
     detect_source_code_exposure,
     extract_scripts,
@@ -41,6 +43,9 @@ from core.prefilter import (
     prefilter_text,
 )
 from core.renderer import Renderer, is_spa_shell
+from core.semantic import SemanticEngine
+from core.sourcemap import is_sourcemap_url, parse_sourcemap
+from core.taint import match_findings
 from storage.db import Store
 
 logger = logging.getLogger(__name__)
@@ -58,7 +63,29 @@ class Summary:
     js: int = 0
     json: int = 0
     findings: int = 0
+    # 严重度档位非法、被降级为 medium 的发现数。非零说明有上游（通常是 LLM）
+    # 输出了 low/medium/high/critical 之外的值，严重度分布会因此失真。
+    severity_coerced: int = 0
+    # 语义确认：调用了多少次 AST 判定、其中压掉/加强了各多少条。
+    # 被压掉的条目仍在库里（suppressed=1），只是不进报告——过滤器自身也必须可评估。
+    semantic_calls: int = 0
+    semantic_dropped: int = 0
+    semantic_boosted: int = 0
+    # sourcemap 通道：解码出的源文件数，以及被当作伪源/超大文件跳过的条数。
+    # 两个数字一起看才知道 map 是"没有源码"还是"源码被上限挡住了"。
+    sourcemap_files: int = 0
+    sourcemap_skipped: int = 0
+    # 运行时数据流：收集到的记录数，以及其中有多少条静态发现被运行时证实。
+    # 证实数只可能小于等于发现数，两者的比值就是"这批发现里有多少是活的"。
+    taint_records: int = 0
+    verified: int = 0
+    # 渲染期间浏览器真实发出的接口数（区别于静态正则从 bundle 里推断的路径）
+    endpoints_runtime: int = 0
     endpoints: int = 0
+    # 从代码/运行时发现过的候选路径总数（paths 表新增行数）。
+    # 与 endpoints 的区别：endpoints 只统计真正探测成功的方法组合，
+    # 预算耗尽或请求失败的路径仍会进 paths，保证导出清单一条不漏。
+    paths: int = 0
     # 接口探测异常跳过的次数。原先 _handle_endpoint 无隔离，异常冒泡到 worker
     # 兜底后 ep_hash 已标记 dedup 不回滚，重跑也不再探，状态永久缺失。
     endpoint_failures: int = 0
@@ -86,6 +113,9 @@ class Orchestrator:
         self.dedup = dedup
         self.method_prober = MethodProber(cfg, fetcher.proxy_pool, fetcher.client)
         self.renderer = Renderer(cfg)
+        # 语义确认引擎：AST 判定"这个字面量被赋给了谁"，把库版本号一类噪音压掉。
+        # 纯下载模式不建（下载不改写任何判定），引擎不可用时所有调用静默降级。
+        self.semantic = SemanticEngine()
         self.summary = Summary()
         self.queue: asyncio.Queue[tuple[str, int, str]] = asyncio.Queue()
         self.per_domain: Counter[str] = Counter()
@@ -105,7 +135,14 @@ class Orchestrator:
         # LLM、接口探测），因此不需要 API Key，可完全离线运行。
         self.download_only = False
         self.download_dir: Path | None = None
+        # 审计模式下的「同时保存前端代码」：只影响是否落盘，不影响审计流水线。
+        # download_only 仍表示“只下载不审计”，两者独立，避免一个开关承担两种语义。
+        self.save_files = False
         self._dl_lock = asyncio.Lock()
+        # 运行时污点记录汇总，扫描收尾时与静态发现统一比对
+        self._taint: list[dict] = []
+        # 渲染期间浏览器真实发出的接口，收尾时统一写库（区别于静态推断的路径）
+        self._runtime_eps: list[dict] = []
 
     # ---------- 暂停 / 恢复 / 动态调参（线程安全，均派发到事件循环） ----------
     def cancel(self, force: bool = True) -> bool:
@@ -243,6 +280,8 @@ class Orchestrator:
 
     async def _save_to_disk(self, fr, kind: str) -> None:
         """纯下载模式落盘。内容哈希去重：不同 query 的相同内容只写一次。"""
+        if self.download_dir is None:
+            return
         ch = content_hash(fr.body)
         if self.dedup.seen_downloaded(ch):
             self.summary.skipped_dup += 1
@@ -311,6 +350,9 @@ class Orchestrator:
         else:
             contents = await self.store.load_seen_content_hashes()
             self.dedup.audited_contents |= contents
+            if self.save_files:
+                downloaded = await self.store.load_downloaded_hashes()
+                self.dedup.downloaded_contents |= downloaded
         if seen or contents:
             logger.info("断点续跑：已加载 %d 条历史 URL、%d 条内容哈希记录",
                         len(seen), len(contents))
@@ -346,7 +388,68 @@ class Orchestrator:
             for w in self._workers:
                 w.cancel()
             await asyncio.gather(*self._workers, return_exceptions=True)
+            # 运行时验证放在 worker 全部退出之后：一条凭证常常由 A 页面渲染触发使用、
+            # 却定义在 B 页面的 JS 里，逐页比对必然漏配。
+            await self._record_runtime_endpoints()
+            await self._verify_with_taint()
+            # 语义引擎是常驻子进程，不关会留下一个孤儿 node 进程
+            await self.semantic.close()
         return self.summary
+
+    async def _record_runtime_endpoints(self) -> None:
+        """把渲染期间浏览器真实发出的 XHR/fetch 记为接口。
+
+        静态路径探测和这一层解决的不是同一个问题：前者回答"这个路径存不存在"，
+        后者回答"页面实际在调什么"。后者是既成事实，前者的失败率高得多，所以
+        两份数据都留，但要能区分来源。
+        """
+        if not self._runtime_eps:
+            return
+        written = 0
+        for rec in self._runtime_eps:
+            url = str(rec.get("url") or "")
+            method = str(rec.get("method") or "GET").upper()
+            if not url:
+                continue
+            if not is_in_scope(url, self.cfg.scope.domains, self.cfg.scope.allow_subdomains):
+                continue
+            try:
+                # 运行时真实请求过的地址一定是接口，直接按 api 归类；
+                # 先记候选路径，再写方法探测结果，两者互不覆盖。
+                await self._record_path(url, url, "runtime", origin="runtime", kind="api")
+                await self.store.save_runtime_endpoint({
+                    "ep_hash": url_hash(url), "method": method, "url": url,
+                    "source": "runtime", "status": int(rec.get("status") or 0),
+                })
+                written += 1
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("写入运行时接口失败 %s %s：%s", method, url, exc)
+        if written:
+            self.summary.endpoints_runtime = len({
+                (str(r.get("method") or "GET").upper(), str(r.get("url") or ""))
+                for r in self._runtime_eps
+            })
+            logger.info("运行时接口：记录 %d 次真实 XHR/fetch 请求", written)
+
+    async def _verify_with_taint(self) -> None:
+        """把静态发现与运行时数据流对齐，标记哪些发现真的出现在出站请求里。
+
+        匹配不到不是"证伪"：那条路径这次可能根本没被触发（未登录、按钮没点到、
+        页面超时）。所以这里只做加法，从不把未命中的发现标成假阳性。
+        """
+        if not self._taint:
+            return
+        findings = await self.store.all_findings()
+        hits = match_findings(findings, self._taint)
+        if not hits:
+            logger.info("运行时验证：收集 %d 条数据流记录，但未匹配到任何静态发现",
+                        len(self._taint))
+            return
+        for fid, evidence in hits.items():
+            await self.store.mark_verified(fid, evidence)
+        self.summary.verified += len(hits)
+        logger.info("运行时验证：%d / %d 条静态发现被出站数据流证实",
+                    len(hits), len(findings))
 
     async def _enqueue(self, url: str, depth: int, source: str) -> bool:
         """入队（depth 为入队节点自身深度）。返回是否入队。"""
@@ -437,6 +540,15 @@ class Orchestrator:
         })
         self.summary.fetched += 1
 
+        # 抓到的每个节点本身也是一条"发现过的路径"：导出 source / all 视图时，
+        # 真正存在的 .js 必须出现，不能只有从 JS 字符串里猜出来的那些。
+        await self._record_path(fr.final_url, fr.final_url, source)
+
+        # 审计模式勾选「同时保存前端代码」：审计照常进行，额外落盘一份。
+        # 纯下载模式在下面的分支里落盘，这里不重复写。
+        if self.save_files and not self.download_only:
+            await self._save_to_disk(fr, kind)
+
         # ===== 纯下载模式：只落盘 + 递归，跳过全部审计环节 =====
         if self.download_only:
             await self._save_to_disk(fr, kind)
@@ -451,14 +563,14 @@ class Orchestrator:
         cms_findings = analyze_url_for_cms_findings(url)
         for f in cms_findings:
             await self._record_finding(fr.url, f.ftype, f.severity, f.value,
-                                       f.context, f.confidence, f.reason)
+                                       f.context, f.confidence, f.reason, f.rule_id)
 
         # ===== 新增：源码暴露检测（零 token 成本）=====
         if fr.body and kind in ("html", "text", "other"):
             sc_findings = detect_source_code_exposure(fr.body, url, fr.content_type)
             for f in sc_findings:
                 await self._record_finding(fr.url, f.ftype, f.severity, f.value,
-                                           f.context, f.confidence, f.reason)
+                                           f.context, f.confidence, f.reason, f.rule_id)
 
         if kind == "html":
             self.summary.html += 1
@@ -486,6 +598,9 @@ class Orchestrator:
             # ===== 新增：JSON 配置块敏感字段检测 =====
             json_cfg_findings = detect_json_config_secrets(code)
             pf.findings.extend(json_cfg_findings)
+            # 内联脚本是 JS，同样能拿 AST 判断"赋给了谁"——window.__CONFIG__ 里的
+            # apiKey 与页面里的版本号字符串，是这里最常见的两类噪音来源。
+            await self._semantic_filter(fr.url, code, pf)
             await self._record_local(fr.url, pf, depth)
 
         await self._render_and_enqueue(fr, depth, audit=True, html=html, external=external)
@@ -543,6 +658,15 @@ class Orchestrator:
                 continue
             await self._enqueue(js_url, depth + 1, f"cdp:{fr.url}")
         self.summary.render_route_count += len(rr.routes)
+        # 运行时数据流记录：留到扫描收尾时统一和静态发现比对，因为一条凭证可能
+        # 在 A 页面被渲染触发、而对应发现来自 B 页面的 JS 文件，逐页比对会漏配。
+        if rr.taint:
+            self._taint.extend(rr.taint)
+            self.summary.taint_records += len(rr.taint)
+        # 渲染期间真实发出的接口：留到收尾统一写库，避免同一 (URL, 方法) 被
+        # 多个页面的渲染重复记录、互相覆盖。
+        if rr.xhr:
+            self._runtime_eps.extend(rr.xhr)
         if not audit:
             return
         for hf in rr.hook_findings:
@@ -551,7 +675,7 @@ class Orchestrator:
             if snippet:
                 await self._record_finding(
                     fr.url, f"hook_{htype}", "low", str(snippet)[:512], "", 0.3,
-                    f"JS Hook 捕获：{htype}"
+                    f"JS Hook 捕获：{htype}", f"hook.{htype}"
                 )
 
     async def _handle_js(self, fr, depth: int) -> None:
@@ -563,12 +687,13 @@ class Orchestrator:
             sc_findings = detect_source_code_exposure(fr.body, fr.url, fr.content_type)
             for f in sc_findings:
                 await self._record_finding(fr.url, f.ftype, f.severity, f.value,
-                                           f.context, f.confidence, f.reason)
+                                           f.context, f.confidence, f.reason, f.rule_id)
 
         # sourcemap：记录泄露 + 尝试抓取（.map 内容本身有价值）
         if pf.source_map:
             await self._record_finding(fr.url, "sourcemap", "low", pf.source_map, "", 0.9,
-                                       "JS 暴露 sourceMappingURL，可还原原始源码")
+                                       "JS 暴露 sourceMappingURL，可还原原始源码",
+                                       "js.sourcemap")
             if depth + 1 <= self.cfg.scan.max_depth:
                 target = resolve_url(fr.final_url, pf.source_map)
                 if target:
@@ -581,12 +706,19 @@ class Orchestrator:
             if target:
                 await self._enqueue(target, depth + 1, fr.url)
 
+        await self._semantic_filter(fr.url, text, pf)
         await self._record_local(fr.url, pf, depth)
         await self._llm_audit(fr, pf, depth)
 
     async def _handle_json(self, fr, depth: int) -> None:
-        # JSON 默认只做本地扫描 + 接口记录；开启 audit_json 后才送 LLM 语义审计
         text = decode(fr.body)
+        # sourcemap 走独立通道：它既是"源码泄露"的证据，本身又是一份未压缩源码。
+        # 只在 URL 以 .map 结尾时进这条分支——判断内容形态需要解析整个 JSON，
+        # 2.8MB 的 map 解两遍纯属浪费。
+        if is_sourcemap_url(fr.url):
+            await self._handle_sourcemap(fr, text, depth)
+            return
+        # JSON 默认只做本地扫描 + 接口记录；开启 audit_json 后才送 LLM 语义审计
         pf = prefilter_text(text, self.cfg.scan.snippet_context, self.cfg.scan.llm_snippet_cap,
                             self.cfg.scan.chunk_scan_kb)
         # ===== 新增：JSON 配置块敏感字段检测 =====
@@ -595,6 +727,68 @@ class Orchestrator:
         await self._record_local(fr.url, pf, depth)
         if self.cfg.scan.audit_json:
             await self._llm_audit(fr, pf, depth)
+
+    async def _handle_sourcemap(self, fr, text: str, depth: int) -> None:
+        """把 sourcemap 里的原始源码当成独立审计输入。
+
+        与压缩产物的差别不在"多扫一遍"，而在扫到的东西不同：bundle 里 `apiKey`
+        可能已经被 mangle 成 `a`，源码里还是 `apiKey`；Vue 组件的 `<template>`
+        在 bundle 里已编译成 render 函数，源码里才是可读的模板。
+        """
+        res = parse_sourcemap(text, fr.url)
+        if res.error:
+            logger.debug("sourcemap 解析失败 %s：%s", fr.url, res.error)
+            return
+        skipped = res.skipped_pseudo + res.skipped_empty + res.skipped_large + res.skipped_vendor
+        self.summary.sourcemap_files += len(res.files)
+        self.summary.sourcemap_skipped += skipped
+        logger.info("sourcemap %s：解码 %d 个源文件（伪源 %d / 空 %d / 超大 %d / 第三方库 %d / 合并重复 %d）",
+                    fr.url, len(res.files), res.skipped_pseudo, res.skipped_empty,
+                    res.skipped_large, res.skipped_vendor, res.merged)
+        for sf in res.files:
+            pf = prefilter_js(sf.code, self.cfg.scan.snippet_context,
+                              self.cfg.scan.llm_snippet_cap, self.cfg.scan.chunk_scan_kb)
+            # 源文件里的 sourceMappingURL 注释不再触发二次抓取，否则会回环
+            pf.source_map = ""
+            pf.chunk_urls = []
+            await self._semantic_filter(sf.url, sf.code, pf)
+            await self._record_local(sf.url, pf, depth, record_endpoints=False)
+
+    async def _semantic_filter(self, url: str, code: str, pf: PrefilterResult) -> None:
+        """用 AST 语义确认每条正则命中，把有明确语义证据的噪音标记为抑制。
+
+        只对 suggest=drop 的判定动手。boost 仅提升置信度并补上赋值路径作为证据，
+        keep / unknown 一律原样保留——语义层不该有"我确认这条没问题"的权力，
+        否则解析盲区会直接变成漏报，而且是无声的。
+        """
+        if not pf.findings or not self.semantic.available():
+            return
+        hits = [{"value": f.value} for f in pf.findings if f.value]
+        if not hits:
+            return
+        verdicts = await self.semantic.confirm(url, code, hits)
+        self.summary.semantic_calls += 1
+        if not verdicts:
+            return
+        for f in pf.findings:
+            v = verdicts.get(f.value)
+            if not v:
+                continue
+            if v.get("suggest") == "drop":
+                f.suppressed = True
+                f.suppressed_note = str(v.get("note") or v.get("risk") or "")
+                continue
+            if v.get("suggest") == "boost":
+                try:
+                    score = float(v.get("score") or 0)
+                except (TypeError, ValueError):
+                    score = 0.0
+                if score > f.confidence:
+                    f.confidence = score
+                    self.summary.semantic_boosted += 1
+                assign = str(v.get("assign") or "")
+                if assign:
+                    f.reason = f"{f.reason}；语义确认：赋给 {assign}".lstrip("；")
 
     def _llm_full_enabled(self, url: str) -> bool:
         """是否对无正则命中的内容也送全量片段：全局开关或域名白名单命中。"""
@@ -627,41 +821,87 @@ class Orchestrator:
         await self._record_llm(fr.url, result, depth)
 
     # ---------- 结果记录与递归 ----------
-    async def _record_local(self, source: str, pf: PrefilterResult, depth: int) -> None:
-        for f in pf.findings:
+    async def _record_local(self, source: str, pf: PrefilterResult, depth: int,
+                            record_endpoints: bool = True) -> None:
+        for f in dedupe_findings(pf.findings):
             await self._record_finding(source, f.ftype, f.severity, f.value,
-                                       f.context, f.confidence, f.reason)
+                                       f.context, f.confidence, f.reason, f.rule_id,
+                                       f.suppressed)
+        # sourcemap 解出的源文件里，路径是相对模块的（`../api/user`），拿去当接口
+        # 探测目标会全部失败并污染接口统计，所以那条通道只记发现不记接口。
+        if not record_endpoints:
+            return
         for p in pf.api_paths:
             await self._handle_endpoint(source, p, depth)
 
     async def _record_llm(self, source: str, result, depth: int) -> None:
         for f in result.findings:
-            severity = f.severity.lower()
-            if severity not in SEVERITY_RANK:
-                severity = "medium"
-            await self._record_finding(source, f.type, severity, f.value,
-                                       f.context, f.confidence, f.reason)
+            # 模型给的 type 进 rule_id：llm.token / llm.aksk / llm.other……
+            # 这样评估时能把"本地规则漏掉、只有模型捞到"的那部分单独算出来。
+            await self._record_finding(source, f.type, f.severity, f.value,
+                                       f.context, f.confidence, f.reason,
+                                       f"llm.{f.type or 'other'}")
         for e in result.endpoints:
-            await self._handle_endpoint(source, e.path, depth)
+            await self._handle_endpoint(source, e.path, depth, origin="llm")
 
     async def _record_finding(self, source: str, ftype: str, severity: str, value: str,
-                              context: str, confidence: float, reason: str = "") -> None:
+                              context: str, confidence: float, reason: str = "",
+                              rule_id: str = "", suppressed: bool = False) -> None:
+        raw_severity = severity
+        severity = severity.lower() if severity else ""
         if severity not in SEVERITY_RANK:
+            # 不再静默改写：计数 + 留痕。LLM 返回 info/warning 之类非法档位时，
+            # 若无声降级，报告的严重度分布会凭空多出一批 medium，评估出来的
+            # 精度指标因此不可信。
             severity = "medium"
-        self.summary.findings += 1
+            if not suppressed:
+                self.summary.severity_coerced += 1
+            logger.debug("非法严重度 %r 已降级为 medium（来源规则 %s）",
+                         raw_severity, rule_id or ftype)
+        if suppressed:
+            self.summary.semantic_dropped += 1
+        else:
+            self.summary.findings += 1
         await self.store.save_finding({
             "source_url": source, "ftype": ftype, "severity": severity,
             "value": (value or "")[:512], "context": (context or "")[:1000],
             "confidence": confidence, "reason": (reason or "")[:300],
+            "rule_id": rule_id or "", "suppressed": 1 if suppressed else 0,
         })
 
-    async def _handle_endpoint(self, source: str, path: str, depth: int) -> None:
+    async def _record_path(self, url: str, raw: str, source: str,
+                           origin: str = "static", kind: str = "") -> None:
+        """记录一条候选路径，与后续是否探测成功无关。
+
+        paths 表是导出清单的事实来源：接口探测有预算上限，POST 还会跳过危险
+        路径；如果只在探测成功时写库，这些路径会在导出时凭空消失。
+        """
+        if not is_in_scope(url, self.cfg.scope.domains, self.cfg.scope.allow_subdomains):
+            return
+        try:
+            created = await self.store.save_path({
+                "path_hash": url_hash(url), "url": url,
+                "raw": (raw or "")[:2048], "source_url": source,
+                "kind": kind or classify_path(url), "origin": origin,
+            })
+        except Exception as exc:  # noqa: BLE001
+            # 路径记录失败不应打断审计：它只是导出用的辅助数据。
+            logger.debug("记录路径失败 %s：%s", url, exc)
+            return
+        if created:
+            self.summary.paths += 1
+
+    async def _handle_endpoint(self, source: str, path: str, depth: int,
+                               origin: str = "static") -> None:
         target = resolve_url(source, path)
         if not target:
             return
         canonical = normalize_url(target)
         if not is_in_scope(canonical, self.cfg.scope.domains, self.cfg.scope.allow_subdomains):
             return
+        # 先记“发现过这条路径”，再决定是否探测：探测预算耗尽、请求失败或
+        # 危险路径跳过 POST，都不应让导出清单丢掉这条 URL。
+        await self._record_path(canonical, path, source, origin=origin)
         ep_hash = url_hash(canonical)
         # 1) 多方法探测（OPTIONS/POST；GET 状态由抓取阶段记录）
         #    整段隔离异常：probe 已自行吞掉单次请求失败，但 store 写库 / 结果

@@ -72,6 +72,7 @@ button.primary:disabled { opacity: .5; cursor: not-allowed; }
 button.ghost { background: transparent; }
 button.danger { color: var(--err); border-color: rgba(214, 53, 82, .5); }
 button.danger:hover { border-color: var(--err); background: rgba(214, 53, 82, .07); }
+button:disabled { opacity: .5; cursor: not-allowed; }
 .btn-row { display: flex; gap: 10px; margin-top: 4px; flex-wrap: wrap; }
 
 .main { display: flex; flex-direction: column; }
@@ -129,7 +130,9 @@ td { word-break: break-all; }
 .stat.s2 { color: var(--ok); } .stat.s4 { color: var(--high); } .stat.s5 { color: var(--err); }
 .muted { color: var(--muted); }
 .empty { color: var(--muted); padding: 20px; text-align: center; }
-.dl-row { margin-bottom: 12px; }
+.dl-row { margin-bottom: 12px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.dl-row select { width: auto; min-width: 170px; padding: 7px 9px; font-size: 12px; }
+.dl-row .hint { margin-top: 0; }
 
 /* ---- 模式选择器 ---- */
 .mode-picker { display: flex; flex-direction: column; gap: 8px; }

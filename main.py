@@ -13,6 +13,10 @@
   # 同一个目标要重扫时加 --fresh（否则命中去重记录会显示「成功 0」）
   python main.py --download -u urls.txt --domains example.com --fresh
 
+  # 审计的同时把前端代码存一份，并把接口清单导出成 nuclei / ffuf 可直接吃的 TXT
+  python main.py -u https://target.example.com --domains target.example.com \
+      --save-files -o ./dump --export api --export-format txt
+
 从项目根目录运行。审计与下载共用同一套 Orchestrator 引擎（下载模式即
 download_only=True），两者都具备增强渲染、节点预算控制与统一的去重逻辑。
 """
@@ -40,6 +44,13 @@ from core.orchestrator import Orchestrator
 from core.proxy_pool import ProxyPool
 from core.renderer import Renderer
 from storage.db import Store
+from storage.export import (
+    build_targets,
+    export_bytes,
+    export_filename,
+    filter_targets,
+    render_targets,
+)
 from storage.reporter import write_reports
 
 
@@ -58,7 +69,19 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--download", action="store_true",
                    help="下载模式：递归爬取前端资源并存盘，不审计")
     p.add_argument("-o", "--output", default="downloads",
-                   help="下载模式输出目录（默认 downloads）")
+                   help="下载模式输出目录（默认 downloads）；审计模式下配合 "
+                        "--save-files 作为代码保存目录")
+    p.add_argument("--save-files", action="store_true",
+                   help="审计模式同时把抓到的前端代码落盘（HTML / JS / JSON / "
+                        "sourcemap），目录用 -o/--output；审计结论不受影响")
+    p.add_argument("--export", choices=["none", "all", "api", "source"],
+                   default="none",
+                   help="扫描结束后导出路径清单：all=全部 / api=仅接口 / "
+                        "source=仅源码脚本（默认 none；报告目录总会生成 paths-*.txt）")
+    p.add_argument("--export-format", choices=["txt", "csv", "json"], default="txt",
+                   help="导出格式（默认 txt，每行一个 URL，可直接喂 nuclei / ffuf / Burp）")
+    p.add_argument("--export-out", default=None,
+                   help="导出文件路径；留空写到本次报告目录 paths-<scope>.<格式>")
     p.add_argument("--fresh", action="store_true",
                    help="忽略断点续跑：清空历史状态库后从零重扫"
                         "（不加则重跑同一目标会因命中去重记录而显示「成功 0」）")
@@ -291,6 +314,14 @@ async def amain(args: argparse.Namespace) -> int:
     dedup = Dedup()
     store = Store(cfg.storage.db_path)
     orch = Orchestrator(cfg, store, fetcher, auditor, dedup)
+    if args.save_files:
+        # 审计与落盘共用同一次抓取：内容已在内存里，直接写盘，不额外发请求。
+        out_dir = Path(args.output)
+        if not out_dir.is_absolute():
+            out_dir = (Path.cwd() / out_dir).resolve()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        orch.save_files = True
+        orch.download_dir = out_dir
     print(f"[*] 授权域名白名单：{cfg.scope.domains}")
     print(f"[*] 种子数：{len(seeds)}，深度上限：{cfg.scan.max_depth}，"
           f"并发：{cfg.scan.concurrency}，LLM：{'开' if cfg.scan.llm_enabled else '关'}，"
@@ -299,12 +330,30 @@ async def amain(args: argparse.Namespace) -> int:
     print(f"[*] 断点续跑：{'关（--fresh）' if args.fresh else '开（命中去重记录会跳过）'}")
     if cfg.scan.offline:
         print("[*] 离线模式：不发 LLM、不连代理，渲染阻断白名单外请求；报告就地生成 report.html")
+    if orch.save_files:
+        print(f"[*] 审计同时保存前端代码：{orch.download_dir}")
     try:
         summary = await orch.run(seeds)
     finally:
         await fetcher.close()
         await orch.renderer.close()
     out = await write_reports(cfg, store, summary)
+    exported = ""
+    if args.export != "none":
+        # 导出读的是同一个库：paths 是采集事实，endpoints 补方法与状态码。
+        targets = build_targets(await store.all_paths(), await store.all_endpoints())
+        text = render_targets(targets, args.export, args.export_format)
+        if args.export_out:
+            dest = Path(args.export_out)
+            if not dest.is_absolute():
+                dest = (Path.cwd() / dest).resolve()
+        else:
+            dest = out / export_filename(args.export, args.export_format)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(export_bytes(text, args.export_format))
+        exported = str(dest)
+        print(f"[*] 已导出 {len(filter_targets(targets, args.export))} 条路径"
+              f"（{args.export}/{args.export_format}）→ {dest}")
     store.close()
 
     print("\n===== 扫描完成 =====")
@@ -315,6 +364,11 @@ async def amain(args: argparse.Namespace) -> int:
         print(f"增强渲染：{summary.rendered} 个页面，CDP 发现 {summary.render_js_urls} 个可抓资源，"
               f"{summary.render_route_count} 条路由")
     print(f"跳过：白名单外 {summary.skipped_scope}，重复 {summary.skipped_dup}，超预算 {summary.skipped_budget}")
+    print(f"候选路径：{summary.paths} 条（报告目录已生成 paths-all / paths-api / paths-source.txt）")
+    if args.save_files:
+        print(f"前端代码：{summary.downloaded} 个文件 → {orch.download_dir}")
+    if exported:
+        print(f"路径清单：{exported}")
     print(f"报告目录：{out}")
     return 0
 

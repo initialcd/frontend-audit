@@ -1,17 +1,36 @@
-# 前端代码审计 + 下载工具
+# 前端代码审计与资源采集工具
 
-递归下载目标网站的前端资源（HTML / JS / JSON / sourcemap），本地正则扫描敏感信息与接口路径，可选调用 DeepSeek 做二次语义审计。提供 CLI 和 Web UI 两种入口，两者都内置纯下载模式：不审计、不调 LLM、不需要 API Key，可完全离线运行。
+递归采集网站公开的前端资源（HTML / JS / JSON / sourcemap），在本地完成敏感信息、接口路径和配置暴露检查，也可以调用 DeepSeek 做补充审计。项目提供 CLI 和 Web UI 两种入口，另有纯下载模式：只保存资源，不做审计、不调 LLM，也不需要 API Key。
+
+扫描范围由域名白名单控制。工具不会做目录爆破，递归入口来自页面引用、脚本依赖、sourcemap 和浏览器运行时请求。
+
+## 当前版本的重点更新
+
+这次同步把开发版已经验证过的能力带到了发布版：
+
+- 增加 Node 侧 AST 语义分析引擎。正则命中后先判断可疑值实际被赋予什么对象，版本号等常见误报不会直接进入后续结论；解析失败时保留原始命中，不会因为引擎异常丢掉线索。
+- 增加 sourcemap 输入处理。`sourcesContent` 中的源码可以进入同一条审计流水线，并处理打包运行时代码和重复记录。
+- 增加运行时核验。渲染期间记录真实出站请求，用于核对静态发现的值是否确实出现在请求中；未命中只标记为未验证，不把它当成证伪。
+- 完善路径采集与导出。采集结果保留完整记录，再按 `all`、`api`、`source` 三种视图导出 TXT、CSV 或 JSON，不会因为探测失败或预算耗尽而删除路径。
+- 完善断点续跑、内容哈希去重、失败计数、代理适配和限速抖动，减少重复抓取，也避免系统代理环境影响目标可达性判断。
+- 增加受控污点分析样本、AST 稳定性测试、报告保存和路径导出测试。发布版当前测试套件为 274 个用例，AST 引擎自检为 11/11。
 
 ## 功能
 
 - 双模式：仅下载（离线可用）与审计（可选 LLM），共用同一套递归引擎。
 - 递归爬取：从种子 URL 出发，提取 HTML 中的 `<script>`、JS 中的 chunk 与 sourcemap，持续扩展范围，不做目录爆破。
 - 本地正则扫描：密钥、Token、版本号、API 路径，不消耗 token。
+- AST 语义确认：使用 `@babel/parser` 解析 JS / JSX / TS / TSX，作为本地规则与 LLM 之间的确定性确认层。
+- 运行时核验：根据浏览器实际请求记录，核对静态发现的值是否进入出站请求。
+- 内容与路径去重：按 URL 和响应内容分别记录，支持断点续跑；下载失败、接口探测失败和节点预算也会进入统计。
+- sourcemap 审计：读取 `sourcesContent`，把映射出的源码作为普通审计输入。
 - CMS 敏感路径检测：按路径规则库标记依赖与配置泄露，详见下文。
 - 源码暴露检测：响应体含源码特征但 Content-Type 不对时判定泄露。
 - JSON 配置块分析：内联 JSON 中的安全字段哈希泄露检测。
 - LLM 二次审计：把正则命中的可疑片段交给 DeepSeek 确认，默认只对 JS 开启，JSON 可按需开启。未配置 Key 时自动降级为纯本地正则，不报错、不中断。
 - 接口探测：对发现的 API 路径发 OPTIONS / POST，判断可用方法与 CORS。
+- 路径清单导出：从代码里挖到的 URL 可一键导出 TXT / CSV / JSON，三种视图（全部 / 仅接口 / 仅源码）；报告目录自动生成 `paths-all/api/source.txt` 与 `paths.csv`，TXT 每行一个 URL，可直接喂 nuclei / ffuf / Burp。
+- 审计同时落盘：审计模式下勾选即把抓到的 HTML / JS / JSON / sourcemap 额外存一份，审计结论不受影响，也不重复发请求。
 - 增强渲染：Playwright + CDP + JS Hook。渲染期把浏览器实际请求的资源（脚本、页面、接口）全部交给抓取层重新原始抓取 —— 包含只有运行期才知道地址的 JS 跳转目标与 AJAX 接口。
 - 域名白名单约束：未配置白名单拒绝运行，递归不越界。
 - 多主域名并存：白名单支持多个主域名，资产按最长匹配分组，各组独立配额。
@@ -23,6 +42,11 @@
 
 ```bash
 pip install -r requirements.txt
+
+# 安装 Node 侧 AST 引擎依赖
+cd engine
+npm ci
+cd ..
 ```
 
 需要 SPA 动态渲染时，额外安装 Playwright 浏览器（**注意：装包 ≠ 能渲染**，两步都要做，否则渲染会在运行时降级为纯 httpx，且 SPA 的动态 chunk 一个都抓不到）：
@@ -36,15 +60,18 @@ python -m playwright install chromium     # 下载 chromium 与 headless shell�
 
 ```bash
 python -c "import httpx,pydantic,yaml;print('依赖就绪')"   # 1. 运行依赖
-python -m pytest -q                                        # 2. 单元测试（预期 41 项通过）
-python tests/probe_llm.py                                  # 3. DeepSeek 链路：模型名 / Key / JSON 输出
-python tests/probe_llm_budget.py                           # 4. token 预算与并发稳定性
-python tests/probe_webui_restart.py                        # 5. 取消 / 重开 / 强制复位
+node engine/ast_scan.js --selftest                         # 2. AST 引擎自检（预期 11/11）
+python -m pytest -q                                        # 3. 完整测试（当前预期 274 passed）
+python tests/probe_llm.py                                  # 4. DeepSeek 链路：模型名 / Key / JSON 输出
+python tests/probe_llm_budget.py                           # 5. token 预算与并发稳定性
+python tests/probe_webui_restart.py                        # 6. 取消 / 重开 / 强制复位
 ```
 
-第 5 项需要先在 `tests/smoke_site` 下起一个静态站（`python -m http.server 8877 --bind 127.0.0.1`）并运行 `webui.py`，细节见该脚本头部注释。
+第 6 项需要先在 `tests/smoke_site` 下起一个静态站（`python -m http.server 8877 --bind 127.0.0.1`）并运行 `webui.py`，细节见该脚本头部注释。
 
 增强渲染是否真的就绪，CLI 与 Web UI 都会在任务开始时明确打印状态：判断依据是「包能 import」+「`ms-playwright` 下存在 chromium 内核目录」两级，任何一级缺失都会直接说明，不再静默跳过。
+
+如果只使用纯 HTTP 抓取，可以把渲染模式设为 `off`，不安装 Playwright 浏览器也能完成本地规则、AST 和报告流程。AST 引擎则需要 Node.js 以及 `engine/package-lock.json` 中锁定的依赖。
 
 ## 配置
 
@@ -169,7 +196,11 @@ python main.py --download -u targets.txt --domains example.com -o ./dump -d 3
 | `--no-llm` | 关 | 关闭 LLM，仅本地正则 |
 | `--audit-json` | 关 | JSON 内容也送 LLM 审计 |
 | `--download` | 关 | 下载模式 |
-| `-o` / `--output` | `downloads` | 下载模式输出目录 |
+| `-o` / `--output` | `downloads` | 下载模式输出目录；审计模式下配合 `--save-files` 作为代码保存目录 |
+| `--save-files` | 关 | 审计模式同时把抓到的前端代码落盘，目录用 `-o` / `--output` |
+| `--export` | `none` | 扫描结束导出路径清单：`all` / `api` / `source`；报告目录仍会自动生成 `paths-*.txt` |
+| `--export-format` | `txt` | 导出格式：`txt` / `csv` / `json` |
+| `--export-out` | 空 | 导出文件路径；留空写本次报告目录 `paths-<scope>.<格式>` |
 | `--render` | 配置值 | 增强渲染模式：`off` / `hybrid` / `full` |
 | `--fresh` | 关 | 清空历史状态库后从零重扫（不加则重跑同一目标会因命中去重记录而显示「成功 0」） |
 | `--login-user` | 空 | 可选自动登录账号（需与 `--login-pass` 同时给出），详见「自动登录」 |
@@ -188,6 +219,42 @@ python main.py --download -u urls.txt --domains example.com --fresh -o ./dump
 # SPA 站点想抓运行时 chunk：开启渲染（先确认 Playwright 内核已装）
 python main.py --download -u https://spa.example.com --domains example.com --render hybrid -o ./dump
 ```
+
+## 审计同时保存前端代码
+
+默认不落盘：审计只把内容送扫描，不留副本。加 `--save-files` 后，抓到的 HTML / JS / JSON / sourcemap 会按 `输出目录/主机名/URL路径` 额外写一份，审计流程与结论不受影响，也不会因此重复发请求。
+
+```bash
+python main.py -u https://target.example.com --domains target.example.com \
+  --save-files -o ./dump
+```
+
+Web UI 对应「审计」模式里的「同时保存前端代码」勾选框；输出目录留空时按任务号分目录（`downloads-audit/<任务号>`），多次任务不会互相覆盖。
+
+## 导出路径清单
+
+从代码里挖到的 URL 是资产发现的主要产物，这里把它变成外部工具能直接消费的清单。三个视图只筛不改数据：
+
+| `--export` | 内容 | 用途 |
+|---|---|---|
+| `all` | 全部候选路径 | 资产盘点 |
+| `api` | 接口形态（含浏览器运行时真实请求） | 喂 nuclei / ffuf / Burp |
+| `source` | 源码 / 脚本（`.js` `.vue` `.ts` `.map` 等） | 后续 AST / 源码分析 |
+
+```bash
+# 只导出接口，TXT 每行一个 URL
+python main.py -u urls.txt --domains example.com --export api
+
+# 全量导出 CSV 到指定文件（带 BOM，Excel 直接打开）
+python main.py -u urls.txt --domains example.com --export all \
+  --export-format csv --export-out ./targets.csv
+```
+
+关键点：导出读的是 `paths` 与 `endpoints` 两张表。`paths` 记录「采集到过这条路径」这一事实，因此接口探测预算耗尽、请求失败、危险路径跳过 POST 都不会让 URL 从清单里消失；`endpoints` 只补方法与状态码。
+
+即使不加 `--export`，报告目录也会生成 `paths-all.txt`、`paths-api.txt`、`paths-source.txt` 与 `paths.csv`，任务结束直接拿，不必再进界面点导出。
+
+Web UI：「接口」选项卡顶部选范围后点「导出 URL (TXT) / CSV / JSON」；「文件」选项卡导出的是落盘文件清单。
 
 ## 审计对象（服务器原始响应 vs 浏览器执行结果）
 
@@ -242,12 +309,14 @@ python webui.py -c config.local.yaml   # 指定配置
 
 审计模式在抓取基础上做敏感信息审计和接口发现，显示「发现 / 接口 / 节点」选项卡，完成后可下载 `report.md` 与 `full.json`。未配置 API Key 时页面会提示将自动降级为纯本地正则，效果等同 CLI 的 `--no-llm`。
 
+「接口」选项卡顶部可按范围导出路径清单：全部 / 仅接口 / 仅源码，格式 TXT / CSV / JSON。勾选「同时保存前端代码」后，审计的同时把抓到的 HTML / JS / JSON / sourcemap 落盘；输出目录留空时按任务号分目录（`downloads-audit/<任务号>`），任务结束在「文件」选项卡查看与导出清单。
+
 两项容易踩的配置在页面上都有明确提示：
 
 - **增强渲染模式**：下拉框下方实时显示该选项当前是否真的生效。Playwright 包或浏览器内核任一缺失，都会直接标红说明并给出安装命令。
 - **校验 TLS 证书**：内网 / 政企 / 银行站点常用自签或私有 CA 证书，勾着这一项会整站抓不到（节点 0、下载 0），取消勾选即可正常抓取。
 
-两种模式都支持运行中改并发和深度并即时应用、暂停继续、取消。下载完成后在「文件」选项卡查看落盘清单，可导出 JSON 或 TXT，同时在输出目录写入 `_manifest.json`。
+两种模式都支持运行中改并发和深度并即时应用、暂停继续、取消。下载完成后在「文件」选项卡查看落盘清单，可导出 JSON 或 TXT，同时在输出目录写入 `_manifest.json`；审计模式勾选「同时保存前端代码」时同理。
 
 ### 自动登录（审计登录后才能看到的页面）
 
@@ -451,7 +520,9 @@ _this.setRequestHeader('x-header-signature', signature.toUpperCase());
 每次扫描在 `reports/<时间戳>/` 下生成：
 
 - `report.md`：敏感信息表、接口探测表、节点明细。
-- `full.json`：全量结构化数据。
+- `full.json`：全量结构化数据（含 `paths` 与 `endpoints`）。
+- `paths-all.txt` / `paths-api.txt` / `paths-source.txt`：三种视图的路径清单，每行一个 URL。
+- `paths.csv`：带 BOM 的 CSV，含方法、状态码、来源，Excel 直接打开。
 
 ## 注意事项
 

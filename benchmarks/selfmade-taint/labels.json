@@ -1,0 +1,267 @@
+{
+  "target": "127.0.0.1:8801 (benchmarks/selfmade-taint/samples)",
+  "expected": [
+    {
+      "source_url": "http://127.0.0.1:8801/p01_A01_innerhtml_hash.js",
+      "value": "el.innerHTML = h",
+      "ftype": "dom_xss",
+      "rule_id": "taint.A-01",
+      "severity": "high",
+      "confirmed": true,
+      "note": "[pos] S-01 location.hash 经变量 P-01 到 innerHTML"
+    },
+    {
+      "source_url": "http://127.0.0.1:8801/p02_A02_innerhtml_append_search.js",
+      "value": "out.innerHTML += decodeURIComponent(location.search)",
+      "ftype": "dom_xss",
+      "rule_id": "taint.A-02",
+      "severity": "high",
+      "confirmed": true,
+      "note": "[pos] S-02 经非净化函数 P-05（decodeURIComponent 不是净化器）"
+    },
+    {
+      "source_url": "http://127.0.0.1:8801/p03_A03_outerhtml_template.js",
+      "value": "box.outerHTML = `<div>${q}</div>`",
+      "ftype": "dom_xss",
+      "rule_id": "taint.A-03",
+      "severity": "high",
+      "confirmed": true,
+      "note": "[pos] S-02 经模板字符串 P-03"
+    },
+    {
+      "source_url": "http://127.0.0.1:8801/p04_A04_insertadjacent_referrer.js",
+      "value": "list.insertAdjacentHTML('beforeend', '<li>' + document.referrer + '</li>')",
+      "ftype": "dom_xss",
+      "rule_id": "taint.A-04",
+      "severity": "high",
+      "confirmed": true,
+      "note": "[pos] S-06 document.referrer 经拼接 P-02 到第 1 参"
+    },
+    {
+      "source_url": "http://127.0.0.1:8801/p05_A05_document_write_search.js",
+      "value": "document.write(location.search)",
+      "ftype": "dom_xss",
+      "rule_id": "taint.A-05",
+      "severity": "high",
+      "confirmed": true,
+      "note": "[pos] S-02 直达 document.write 第 0 参"
+    },
+    {
+      "source_url": "http://127.0.0.1:8801/p06_A06_jquery_html_windowname.js",
+      "value": "$('#box').html(name)",
+      "ftype": "dom_xss",
+      "rule_id": "taint.A-06",
+      "severity": "high",
+      "confirmed": true,
+      "note": "[pos] S-07 window.name 到 jQuery .html()"
+    },
+    {
+      "source_url": "http://127.0.0.1:8801/p07_A07_jquery_append_params.js",
+      "value": "$('#list').append(row)",
+      "ftype": "dom_xss",
+      "rule_id": "taint.A-07",
+      "severity": "high",
+      "confirmed": true,
+      "note": "[pos] S-10 URLSearchParams.get 经拼接到 jQuery .append()"
+    },
+    {
+      "source_url": "http://127.0.0.1:8801/p08_A08_setattribute_onclick.js",
+      "value": "btn.setAttribute('onclick', code)",
+      "ftype": "dom_xss",
+      "rule_id": "taint.A-08",
+      "severity": "high",
+      "confirmed": true,
+      "note": "[pos] S-01 到 setAttribute 事件属性第 1 参"
+    },
+    {
+      "source_url": "http://127.0.0.1:8801/p09_A09_contextual_fragment_storage.js",
+      "value": "range.createContextualFragment(tpl)",
+      "ftype": "dom_xss",
+      "rule_id": "taint.A-09",
+      "severity": "high",
+      "confirmed": true,
+      "note": "[pos] S-09 localStorage.getItem 到 createContextualFragment"
+    },
+    {
+      "source_url": "http://127.0.0.1:8801/p23_A01_unsanitized_slice.js",
+      "value": "el.innerHTML = id",
+      "ftype": "dom_xss",
+      "rule_id": "taint.A-01",
+      "severity": "high",
+      "confirmed": true,
+      "note": "[pos] n10 的阴性对照：同结构但没有 parseInt，必须报"
+    },
+    {
+      "source_url": "http://127.0.0.1:8801/p10_B01_eval_hash.js",
+      "value": "eval(location.hash.slice(1))",
+      "ftype": "code_injection",
+      "rule_id": "taint.B-01",
+      "severity": "critical",
+      "confirmed": true,
+      "note": "[pos] S-01 直达 eval"
+    },
+    {
+      "source_url": "http://127.0.0.1:8801/p11_B02_new_function_cookie.js",
+      "value": "new Function('a', body)",
+      "ftype": "code_injection",
+      "rule_id": "taint.B-02",
+      "severity": "critical",
+      "confirmed": true,
+      "note": "[pos] S-08 document.cookie 读取到 new Function"
+    },
+    {
+      "source_url": "http://127.0.0.1:8801/p12_B03_settimeout_string.js",
+      "value": "setTimeout('render(' + q + ')', 100)",
+      "ftype": "code_injection",
+      "rule_id": "taint.B-03",
+      "severity": "critical",
+      "confirmed": true,
+      "note": "[pos] S-02 拼进字符串形式的 setTimeout 第 0 参（BinaryExpression）"
+    },
+    {
+      "source_url": "http://127.0.0.1:8801/p13_B04_setinterval_string.js",
+      "value": "setInterval('tick(\"' + location.hash + '\")', 500)",
+      "ftype": "code_injection",
+      "rule_id": "taint.B-04",
+      "severity": "critical",
+      "confirmed": true,
+      "note": "[pos] S-01 拼进字符串形式的 setInterval 第 0 参"
+    },
+    {
+      "source_url": "http://127.0.0.1:8801/p14_C01_location_href_next.js",
+      "value": "location.href = next",
+      "ftype": "open_redirect",
+      "rule_id": "taint.C-01",
+      "severity": "medium",
+      "confirmed": true,
+      "note": "[pos] S-10 next 参数到 location.href 赋值"
+    },
+    {
+      "source_url": "http://127.0.0.1:8801/p15_C02_location_assign_referrer.js",
+      "value": "location.assign(back)",
+      "ftype": "open_redirect",
+      "rule_id": "taint.C-02",
+      "severity": "medium",
+      "confirmed": true,
+      "note": "[pos] S-06 到 location.assign"
+    },
+    {
+      "source_url": "http://127.0.0.1:8801/p16_C03_location_replace_hash.js",
+      "value": "location.replace(target)",
+      "ftype": "open_redirect",
+      "rule_id": "taint.C-03",
+      "severity": "medium",
+      "confirmed": true,
+      "note": "[pos] S-01 到 location.replace"
+    },
+    {
+      "source_url": "http://127.0.0.1:8801/p17_C04_window_open_param.js",
+      "value": "window.open(url)",
+      "ftype": "open_redirect",
+      "rule_id": "taint.C-04",
+      "severity": "medium",
+      "confirmed": true,
+      "note": "[pos] S-10 到 window.open 第 0 参"
+    },
+    {
+      "source_url": "http://127.0.0.1:8801/p18_D01_postmessage_star.js",
+      "value": "parent.postMessage({token: localStorage.getItem('token')}, '*')",
+      "ftype": "postmessage_wildcard",
+      "rule_id": "taint.D-01",
+      "severity": "medium",
+      "confirmed": true,
+      "note": "[pos] 目标源为 '*'，凭证可被任意嵌入方收到（D-01 是配置缺陷，不依赖 Source）"
+    },
+    {
+      "source_url": "http://127.0.0.1:8801/p19_E01_react_dangerously.js",
+      "value": "dangerouslySetInnerHTML={{__html: q}}",
+      "ftype": "dom_xss",
+      "rule_id": "taint.E-01",
+      "severity": "high",
+      "confirmed": true,
+      "note": "[pos] 源码级 JSX 样本（线上 bundle 已编译成 createElement，此样本只验证 JSX 路径）"
+    },
+    {
+      "source_url": "http://127.0.0.1:8801/p20_E02_bypass_security.js",
+      "value": "this.sanitizer.bypassSecurityTrustHtml(html)",
+      "ftype": "dom_xss",
+      "rule_id": "taint.E-02",
+      "severity": "high",
+      "confirmed": true,
+      "note": "[pos] S-01 到 Angular bypassSecurityTrustHtml"
+    },
+    {
+      "source_url": "http://127.0.0.1:8801/p21_F01_cookie_write_hash.js",
+      "value": "document.cookie = 'lang=' + location.hash.slice(1)",
+      "ftype": "cookie_injection",
+      "rule_id": "taint.F-01",
+      "severity": "medium",
+      "confirmed": true,
+      "note": "[pos] S-01 写入 document.cookie（Cookie 注入）"
+    },
+    {
+      "source_url": "http://127.0.0.1:8801/p22_F02_storage_write_search.js",
+      "value": "localStorage.setItem('draft', location.search)",
+      "ftype": "storage_write",
+      "rule_id": "taint.F-02",
+      "severity": "low",
+      "confirmed": true,
+      "note": "[pos] F-02 是传播节点不是真 Sink：报告措辞为「存储写入点」，severity=low"
+    },
+    {
+      "source_url": "http://127.0.0.1:8801/x01_P06_param_into_sink.js",
+      "value": "out.innerHTML = s",
+      "ftype": "dom_xss",
+      "rule_id": "taint.A-01",
+      "severity": "high",
+      "confirmed": true,
+      "note": "[cross] P-06 形参绑定：Source 在调用点，Sink 在被调函数体内"
+    },
+    {
+      "source_url": "http://127.0.0.1:8801/x02_D02_message_no_origin.js",
+      "value": "panel.innerHTML = e.data",
+      "ftype": "dom_xss",
+      "rule_id": "taint.D-02",
+      "severity": "high",
+      "confirmed": true,
+      "note": "[cross] S-11 event.data 在 message 处理器内未校验 e.origin 即写入 innerHTML"
+    },
+    {
+      "source_url": "http://127.0.0.1:8801/x03_P07_return_into_sink.js",
+      "value": "box.innerHTML = getQ()",
+      "ftype": "dom_xss",
+      "rule_id": "taint.A-01",
+      "severity": "high",
+      "confirmed": true,
+      "note": "[cross] P-07 返回值传播：Source 在被调函数 return 里"
+    },
+    {
+      "source_url": "http://127.0.0.1:8801/s01_secret_aws_config.js",
+      "value": "AKIAIOSFODNN7EXAMPLE",
+      "ftype": "aws_ak",
+      "rule_id": "secret.aws_ak",
+      "severity": "critical",
+      "confirmed": true,
+      "note": "[sec] AWS 官方文档示例形态的 AK 硬编码在存储配置里（合成值）"
+    },
+    {
+      "source_url": "http://127.0.0.1:8801/s02_secret_aliyun_config.js",
+      "value": "LTAI5tFakeKey0000000000",
+      "ftype": "aliyun_ak",
+      "rule_id": "secret.aliyun_ak",
+      "severity": "critical",
+      "confirmed": true,
+      "note": "[sec] 阿里云 AK 形态硬编码（合成值）"
+    },
+    {
+      "source_url": "http://127.0.0.1:8801/s03_secret_default_password.js",
+      "value": "Adm1n@2026pass",
+      "ftype": "generic_secret",
+      "rule_id": "secret.generic_secret",
+      "severity": "high",
+      "confirmed": true,
+      "note": "[sec] 默认管理员口令硬编码"
+    }
+  ],
+  "ignored": []
+}

@@ -260,3 +260,55 @@ def is_static_asset(url: str, excluded_extensions: list[str]) -> bool:
     except ValueError:
         return False
     return any(path.endswith(ext) for ext in excluded_extensions)
+
+
+# ---------- 路径分类（导出视图用） ----------
+_SOURCE_EXTS = (
+    ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".vue", ".svelte",
+    ".css", ".scss", ".sass", ".less", ".map",
+)
+_API_EXTS = (
+    ".php", ".asp", ".aspx", ".jsp", ".jspx", ".do", ".action",
+    ".ashx", ".cgi", ".json",
+)
+_PAGE_EXTS = (".html", ".htm", ".xhtml", ".shtml")
+_ASSET_EXTS = (
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".svg",
+    ".woff", ".woff2", ".ttf", ".eot", ".otf",
+    ".mp4", ".mp3", ".webm", ".zip", ".gz", ".tar", ".pdf",
+)
+_API_MARKERS = (
+    "/api/", "/rest/", "/graphql", "/rpc/", "/ajax/", "/service/",
+    "/v1/", "/v2/", "/v3/",
+)
+
+
+def classify_path(url: str) -> str:
+    """按 URL 形态给路径分类，供导出视图筛选。
+
+    只做字符串判断，不请求目标：
+    - ``api``：接口形态（/api/、/graphql、.do、.json 等）；
+    - ``source_file``：源码 / 脚本（.js、.vue、.ts、.map、.css 等）；
+    - ``page``：HTML 页面；
+    - ``asset``：图片、字体、压缩包等静态资源；
+    - ``unknown``：形态无法判断（可能是页面，也可能是无特征接口）。
+    """
+    try:
+        path = urlparse(url).path.lower().rstrip("/")
+    except ValueError:
+        return "unknown"
+    if not path:
+        return "unknown"
+    name = path.rsplit("/", 1)[-1]
+    ext = ("." + name.rsplit(".", 1)[-1]) if "." in name else ""
+    if ext in _SOURCE_EXTS:
+        return "source_file"
+    if ext in _ASSET_EXTS:
+        return "asset"
+    if ext in _PAGE_EXTS:
+        return "page"
+    if ext in _API_EXTS:
+        return "api"
+    if any(m in path + "/" for m in _API_MARKERS):
+        return "api"
+    return "unknown"

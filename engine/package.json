@@ -1,0 +1,10 @@
+{
+  "name": "fa-engine",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "前端审计的 JS 语义分析引擎：Node 侧进程，Python 侧通过 JSON 行协议调用",
+  "dependencies": {
+    "@babel/parser": "^7.26.0"
+  }
+}

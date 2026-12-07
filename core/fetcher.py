@@ -225,7 +225,13 @@ class Fetcher:
             return fr
 
     def classify(self, fr: FetchResult) -> str:
-        """把响应分成 html / js / json / text / empty / other，决定后续管道。"""
+        """把响应分成 html / js / json / text / empty / other，决定后续管道。
+
+        content-type 之后还有一层按 URL 后缀的兜底，这不是冗余：`.map` 在多数
+        静态服务器（含 nginx 默认配置与各类 CDN）上返回 application/octet-stream，
+        `.js` 也常被这么返回。只看 content-type 会把它们一起降级成纯文本，
+        sourcemap 解码与 JS 正则检测两层会静默失效，报告里只剩几条 CMS 路径。
+        """
         if not fr.body:
             return "empty"
         ct = fr.content_type
@@ -235,6 +241,13 @@ class Fetcher:
             return "js"
         if ct in ("application/json", "text/json"):
             return "json"
+        path = (fr.final_url or "").lower().split("?")[0].split("#")[0]
+        if path.endswith((".map", ".json")):
+            return "json"
+        if path.endswith((".js", ".mjs", ".cjs", ".jsx")):
+            return "js"
+        if path.endswith((".html", ".htm")):
+            return "html"
         if ct in ("text/plain", "application/octet-stream"):
             return "text"
         return "other"

@@ -11,6 +11,7 @@ reports-ui/
 reports-spa/
 downloads/
 downloads-ui/
+downloads-audit/
 downloads-uitest/
 dump/
 dump-*/
@@ -21,3 +22,16 @@ config.local.yaml
 login_state.json
 login_state*.json
 _login_profile
+
+# ---- 扫描产物与测试样本：是被测目标的源码/密钥/接口，属于客户敏感资产 ----
+jnwy_frontend/
+jnwy_adminx/
+config.smoke.yaml
+config.spa-test.yaml
+*.db
+*.db-wal
+*.db-shm
+
+# ---- Node 侧语义分析引擎的依赖与临时产物 ----
+engine/node_modules/
+engine/_probe*.json

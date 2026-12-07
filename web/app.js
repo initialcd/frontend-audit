@@ -9,6 +9,7 @@ let lastLiveLoad = 0; // 运行中结果表刷新的节流时间戳（2s 一次�
 let llmAvailable = false;
 let renderReady = false;      // Playwright 是否真的可用（不可用时渲染选项形同虚设）
 let currentMode = "download"; // download | audit
+let liveSaveFiles = false;    // 当前运行/最近一次任务是否在审计时落盘前端代码
 
 const ACTIVE = ["running", "paused", "cancelling"];
 const isActive = (s) => ACTIVE.includes(s);
@@ -105,13 +106,9 @@ function applyMode(mode) {
   document.querySelectorAll(".audit-only").forEach((el) => {
     el.style.display = isDownload ? "none" : "";
   });
-  document.querySelectorAll(".file-only").forEach((el) => {
-    el.style.display = isDownload ? "" : "none";
-  });
-  $("row-outdir").style.display = isDownload ? "" : "none";
   $("offline-note").style.display = isDownload ? "" : "none";
   $("offline-note-audit").style.display = (!isDownload && !llmAvailable) ? "" : "none";
-  $("card-downloaded").style.display = isDownload ? "" : "none";
+  syncFileVisibility();
 
   const badge = $("badge-mode");
   badge.textContent = "模式: " + (isDownload ? "仅下载（离线可用）" : "审计");
@@ -124,10 +121,27 @@ function applyMode(mode) {
   // 切到隐藏选项卡时回到进度页，避免停留在不存在的内容上
   const active = document.querySelector(".tab.active");
   if (active && active.classList.contains("audit-only") && isDownload) switchTab("progress");
-  if (active && active.classList.contains("file-only") && !isDownload) switchTab("progress");
 
   // 运行中改模式不打断当前任务：按钮文案与提示需要跟着刷新
   updateControls(currentStatus);
+}
+
+// 文件选项卡与保存目录：下载模式始终显示；审计模式只在勾选「同时保存前端代码」时显示。
+// 同时以任务的真实状态为准（liveSaveFiles），避免"界面切到审计但后台任务还在下载"时把文件藏掉。
+function syncFileVisibility() {
+  const showFiles = currentMode === "download" || liveSaveFiles;
+  document.querySelectorAll(".file-only").forEach((el) => {
+    el.style.display = showFiles ? "" : "none";
+  });
+  $("card-downloaded").style.display = showFiles ? "" : "none";
+  const saveOn = currentMode === "download" || $("save_files").checked;
+  $("row-outdir").style.display = saveOn ? "" : "none";
+  $("outdir-label").textContent = currentMode === "download" ? "下载输出目录" : "代码保存目录";
+  $("out_dir").placeholder = currentMode === "download"
+    ? "downloads-ui"
+    : "留空 = downloads-audit/<任务号>";
+  const active = document.querySelector(".tab.active");
+  if (!showFiles && active && active.classList.contains("file-only")) switchTab("progress");
 }
 
 document.querySelectorAll('input[name="mode"]').forEach((r) =>
@@ -148,6 +162,7 @@ document.querySelectorAll(".tab").forEach((t) =>
 $("llm").addEventListener("change", syncAuditJson);
 $("render_mode").addEventListener("change", updateRenderHint);
 $("offline").addEventListener("change", applyOfflineUI);
+$("save_files").addEventListener("change", syncFileVisibility);
 
 // 自动登录：勾选后才展开账号密码输入框，不用时不占地方
 $("login_enabled").addEventListener("change", () => {
@@ -321,6 +336,7 @@ $("start").addEventListener("click", async () => {
     proxy: $("proxy").checked,
     verify_tls: $("verify_tls").checked,
     offline: $("offline").checked,
+    save_files: $("save_files").checked && currentMode === "audit",
     render_mode: $("render_mode").value,
     mode: currentMode,
     out_dir: $("out_dir").value.trim(),
@@ -345,6 +361,8 @@ $("start").addEventListener("click", async () => {
     currentScanId = res.scan_id || "";
     resetResultViews();
     ensurePolling();
+    liveSaveFiles = currentMode === "download" || $("save_files").checked;
+    syncFileVisibility();
     // 自动补协议、以及"种子落在白名单外会被跳过"这类信息，后端会一并回传
     if (res.notice) setTimeout(() => alert(res.notice), 100);
   } catch (e) {
@@ -427,6 +445,7 @@ async function poll() {
     $("m-downloaded").textContent = s.downloaded ?? 0;
     $("m-findings").textContent = s.findings ?? 0;
     $("m-endpoints").textContent = s.endpoints ?? 0;
+    $("m-paths").textContent = s.paths ?? 0;
     $("m-llm").textContent = `${s.llm_calls ?? 0}${s.llm_failures ? "/" + s.llm_failures : ""}`;
     $("m-conc").textContent = `${s.concurrency ?? "-"}/${s.max_depth ?? "-"}`;
     $("m-skip").textContent = `${s.skipped_scope ?? 0}/${s.skipped_dup ?? 0}/${s.skipped_budget ?? 0}`;
@@ -452,6 +471,11 @@ async function poll() {
     setTabCount("endpoints", s.endpoints ?? 0);
     setTabCount("nodes", s.total_nodes ?? 0);
     if (s.mode === "download") setTabCount("files", s.downloaded ?? 0);
+    const hasExport = (s.paths ?? 0) > 0 || (s.endpoints ?? 0) > 0;
+    document.querySelectorAll("#export-row button").forEach((b) => { b.disabled = !hasExport; });
+    $("export-hint").textContent = hasExport
+      ? `已收录 ${s.paths ?? 0} 条候选路径；TXT 每行一个 URL，可直接喂给 nuclei / ffuf / Burp`
+      : "运行一次审计后可导出；TXT 每行一个 URL，可直接喂给 nuclei / ffuf / Burp";
 
     // 换任务了（取消/复位后重开）：清空结果区与计时，避免上一个任务的数据串进来
     if (s.scan_id !== currentScanId) {
@@ -462,6 +486,8 @@ async function poll() {
       }
     }
     liveMode = s.mode || liveMode;
+    liveSaveFiles = s.mode === "download" || !!s.save_files;
+    syncFileVisibility();
 
     // 动态结果：运行中（含暂停/取消中）每 2s 渐进刷新结果表，
     // 完成后强制再全量刷新一次，杜绝"只有任务结束才有内容"。
@@ -599,6 +625,16 @@ function renderNodes(rows) {
 // ---------- 下载 ----------
 function dl(fmt) { window.location.href = "/api/scan/report?format=" + fmt; }
 
+// 路径清单导出：scope=all/api/source，fmt=txt/csv/json
+function dlEndpoints(fmt) {
+  const scope = $("export-scope").value;
+  window.location.href = "/api/scan/export?scope=" + encodeURIComponent(scope) +
+    "&format=" + encodeURIComponent(fmt);
+}
+function dlFiles(fmt) {
+  window.location.href = "/api/scan/files/export?format=" + encodeURIComponent(fmt);
+}
+
 // ---------- 工具 ----------
 async function fetchJSON(url, opts) {
   const init = { method: "GET", headers: { "Accept": "application/json" } };
@@ -655,6 +691,9 @@ function resetResultViews() {
   $("progress-fill").style.width = "0%";
   $("progress-text").textContent = "0% · 完成 0 / 排队 0 / 发现 0";
   ["findings", "endpoints", "nodes", "files"].forEach((n) => setTabCount(n, 0));
+  document.querySelectorAll("#export-row button").forEach((b) => { b.disabled = true; });
+  $("export-hint").textContent =
+    "运行一次审计后可导出；TXT 每行一个 URL，可直接喂给 nuclei / ffuf / Burp";
 }
 function setStatus(text, isError) {
   const el = $("m-status");

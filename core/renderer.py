@@ -148,6 +148,166 @@ JS_HOOK_SCRIPT = r"""
 """
 
 
+def merge_taint(*batches: list[dict]) -> list[dict]:
+    """合并多次采集的运行时记录。
+
+    按 (sink, target, value/body 前缀) 去重：同一个 sink 反复写同一个 key 只算一条，
+    但写入内容不同（先写 token、后写用户信息）必须各自保留。
+    """
+    seen: set[tuple[str, str, str]] = set()
+    out: list[dict] = []
+    for batch in batches:
+        for rec in batch:
+            if not isinstance(rec, dict):
+                continue
+            key = (
+                str(rec.get("sink") or ""),
+                str(rec.get("target") or ""),
+                str(rec.get("value") or "")[:64] + "|" + str(rec.get("body") or "")[:64],
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(rec)
+    return out
+
+
+JS_TAINT_SCRIPT = r"""
+(function() {
+    if (window.__fa_taint__) return;
+    var rec = [];
+    var MAX = 400;
+    window.__fa_taint__ = rec;
+
+    function stack() {
+        try {
+            var s = (new Error()).stack || '';
+            return s.split('\n').slice(2, 6).join(' | ').substring(0, 300);
+        } catch (e) { return ''; }
+    }
+
+    function clip(v, n) {
+        var s = (v === null || v === undefined) ? '' : String(v);
+        return s.length > n ? s.substring(0, n) : s;
+    }
+
+    function push(item) {
+        if (rec.length >= MAX) return;
+        item.stack = stack();
+        item.ts = Date.now();
+        rec.push(item);
+    }
+
+    function headerPairs(h) {
+        var out = [];
+        try {
+            if (!h) return out;
+            if (typeof h.forEach === 'function' && typeof h.get === 'function') {
+                h.forEach(function(v, k) { out.push([clip(k, 60), clip(v, 400)]); });
+            } else if (Array.isArray(h)) {
+                h.forEach(function(p) { if (p && p.length >= 2) out.push([clip(p[0], 60), clip(p[1], 400)]); });
+            } else if (typeof h === 'object') {
+                Object.keys(h).forEach(function(k) { out.push([clip(k, 60), clip(h[k], 400)]); });
+            }
+        } catch (e) {}
+        return out;
+    }
+
+    // fetch：请求头与请求体都要留。凭证既可能挂在 Authorization 上，也可能塞进 body。
+    var _fetch = window.fetch;
+    if (_fetch) {
+        window.fetch = function(input, init) {
+            try {
+                var url = typeof input === 'string' ? input : (input && input.url) || '';
+                var opts = init || {};
+                var hdrs = opts.headers || (input && input.headers);
+                push({
+                    sink: 'fetch',
+                    target: clip(url, 500),
+                    method: String(opts.method || 'GET').toUpperCase(),
+                    headers: headerPairs(hdrs),
+                    body: clip(opts.body, 4000)
+                });
+            } catch (e) {}
+            return _fetch.apply(this, arguments);
+        };
+    }
+
+    // XMLHttpRequest：open 时拿不到 body，send 时才完整，所以状态挂在实例上。
+    var _XHR = window.XMLHttpRequest;
+    if (_XHR && _XHR.prototype) {
+        var _open = _XHR.prototype.open;
+        var _send = _XHR.prototype.send;
+        var _setHeader = _XHR.prototype.setRequestHeader;
+        _XHR.prototype.open = function(method, url) {
+            try {
+                this.__fa = { method: String(method || 'GET').toUpperCase(), url: clip(url, 500), headers: [] };
+            } catch (e) {}
+            return _open.apply(this, arguments);
+        };
+        _XHR.prototype.setRequestHeader = function(k, v) {
+            try { if (this.__fa) this.__fa.headers.push([clip(k, 60), clip(v, 400)]); } catch (e) {}
+            return _setHeader.apply(this, arguments);
+        };
+        _XHR.prototype.send = function(body) {
+            try {
+                if (this.__fa) {
+                    push({
+                        sink: 'xhr',
+                        target: this.__fa.url,
+                        method: this.__fa.method,
+                        headers: this.__fa.headers,
+                        body: clip(body, 4000)
+                    });
+                }
+            } catch (e) {}
+            return _send.apply(this, arguments);
+        };
+    }
+
+    // 存储写入：前端把 token 存本地是常态，写入点等于凭证落地位置。
+    function hookStorage(name, sink) {
+        try {
+            var store = window[name];
+            if (!store) return;
+            var proto = Object.getPrototypeOf(store);
+            var _set = proto.setItem;
+            proto.setItem = function(k, v) {
+                try { push({ sink: sink, target: clip(k, 200), value: clip(v, 2000), headers: [], body: '' }); } catch (e) {}
+                return _set.apply(this, arguments);
+            };
+        } catch (e) {}
+    }
+    hookStorage('localStorage', 'localStorage');
+    hookStorage('sessionStorage', 'sessionStorage');
+
+    try {
+        var desc = Object.getOwnPropertyDescriptor(Document.prototype, 'cookie');
+        if (desc && desc.set) {
+            Object.defineProperty(document, 'cookie', {
+                get: function() { return desc.get.call(this); },
+                set: function(v) {
+                    try { push({ sink: 'cookie', target: '', value: clip(v, 1000), headers: [], body: '' }); } catch (e) {}
+                    return desc.set.call(this, v);
+                },
+                configurable: true
+            });
+        }
+    } catch (e) {}
+
+    // WebSocket：send 出去的内容同样可能带凭证
+    var _WS = window.WebSocket;
+    if (_WS) {
+        var _wsSend = _WS.prototype.send;
+        _WS.prototype.send = function(data) {
+            try { push({ sink: 'websocket', target: clip(this.url, 500), value: clip(data, 2000), headers: [], body: '' }); } catch (e) {}
+            return _wsSend.apply(this, arguments);
+        };
+    }
+})();
+"""
+
+
 def is_spa_shell(html: str, external_scripts: list[str]) -> bool:
     """判断 HTML 是否为 SPA 空壳。"""
     if len(external_scripts) == 0:
@@ -171,6 +331,20 @@ class RenderResult:
     """
     hook_findings: list[dict] = field(default_factory=list)
     """JS Hook 捕获的动态代码执行记录"""
+    taint: list[dict] = field(default_factory=list)
+    """运行时数据流记录：fetch / XHR / 存储 / cookie / WebSocket 的取值与出处。
+
+    回答的是"这条静态发现是不是活的"：一个看起来像凭证的字符串，若从未出现在
+    任何出站请求里，它很可能只是配置占位符；出现在 Authorization 头里的那个，
+    则已经被运行时证实会离开浏览器。这是静态分析给不出的判断。
+    """
+    xhr: list[dict] = field(default_factory=list)
+    """渲染期间浏览器真实发出的 XHR/fetch 请求：url / method / status / content_type。
+
+    这些是接口清单里唯一确定存在的部分——静态正则从 bundle 里推断的路径会在服务端
+    大面积 404，而这里的每条都由浏览器当场发出、由服务端当场回答。两者的区别必须
+    在报告里体现，否则"接口清单"会把猜测和事实写成同一列。
+    """
     collected_scripts: list[str] = field(default_factory=list)
     """Hook 捕获到的动态脚本内容"""
     routes: list[str] = field(default_factory=list)
@@ -371,6 +545,8 @@ class Renderer:
         seen_js: set[str] = set()
         js_urls: list[str] = []
         blocked: list[str] = []
+        xhr: list[dict] = []
+        xhr_seen: set[tuple[str, str]] = set()
 
         def _keep(rurl: str) -> None:
             """判断该 URL 是否值得交给抓取层重新原始抓取（同域 + 非静态资源 + 未见过）。"""
@@ -420,6 +596,15 @@ class Renderer:
 
         page = await context.new_page()
 
+        # 数据流 Hook 必须在导航之前装好。应用启动时发出的首个请求（拉配置、
+        # 取 token、上报埋点）往往带的就是真实凭证，用 page.evaluate 在 goto 之后
+        # 注入等于全程看不见这一段；add_init_script 在每次导航前执行，路由遍历时
+        # 也自动生效。
+        try:
+            await page.add_init_script(JS_TAINT_SCRIPT)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("注入运行时污点 Hook 失败：%s", exc)
+
         # ===== 第一层：CDP 协议层拦截所有请求/响应 =====
         async def on_request(request):
             try:
@@ -428,7 +613,25 @@ class Renderer:
                 pass
 
         async def on_response(response):
-            # capture="all" 时 on_request 已经全收；这里只在 capture="js" 下补漏：
+            # XHR/fetch 是唯一能证明"接口存在"的证据：静态正则会从 bundle 里猜出
+            # 大量路径，其中相当一部分在服务端并不存在；而这些是浏览器当场发出的
+            # 请求，状态码就是服务端的回答。因此这一支不受 capture 模式影响。
+            try:
+                req = response.request
+                if req.resource_type in ("xhr", "fetch"):
+                    canon = normalize_url(str(response.url))
+                    key = (req.method.upper(), canon)
+                    if canon and key not in xhr_seen:
+                        xhr_seen.add(key)
+                        xhr.append({
+                            "url": canon,
+                            "method": req.method.upper(),
+                            "status": int(response.status or 0),
+                            "content_type": (response.headers.get("content-type") or "")[:120],
+                        })
+            except Exception:  # noqa: BLE001
+                pass
+            # capture="js" 时 on_request 只收 .js，这里补漏：
             # URL 不带 .js 后缀、但响应 Content-Type 确实是 JS 的情况。
             if capture != "js":
                 return
@@ -448,6 +651,12 @@ class Renderer:
                             timeout=int(self.cfg.scan.timeout * 1000))
             result.navigated = True
             await asyncio.sleep(1.5 if not offline else 1.0)
+
+            # 首屏流量先采一次：应用启动时发出的请求（取用户信息、拉配置、上报埋点）
+            # 常常就带着真实凭证，而路由遍历和点击会导航到新文档，window.__fa_taint__
+            # 随 window 重建、这段记录随之消失。实测某 SPA 首屏有 30 条记录，等到
+            # 交互结束再读只剩 0 条——不是 hook 没生效，是采得太晚。
+            taint_first = await self._collect_taint(page)
 
             # ===== 第二层：注入 JS 运行时 Hook =====
             await self._inject_hooks(page)
@@ -474,14 +683,16 @@ class Renderer:
             # 收集 Hook 结果
             hook_data = await self._collect_hook_results(page)
             result.hook_findings = hook_data
+            result.taint = merge_taint(taint_first, await self._collect_taint(page))
 
             # 去重后汇总
             result.js_urls = list(dict.fromkeys(js_urls))  # 保序去重
             result.blocked_urls = list(dict.fromkeys(blocked))
+            result.xhr = xhr
 
             logger.info(
-                "增强渲染完成：CDP 发现 %d 个可抓资源，Hook 捕获 %d 条，路由 %d 个",
-                len(result.js_urls), len(hook_data), len(routes),
+                "增强渲染完成：CDP 发现 %d 个可抓资源，Hook 捕获 %d 条，路由 %d 个，接口 %d 个",
+                len(result.js_urls), len(hook_data), len(routes), len(xhr),
             )
             if result.blocked_urls:
                 logger.info("离线模式阻断 %d 个白名单外请求（外网 CDN / 统计 / 字体等）",
@@ -491,6 +702,7 @@ class Renderer:
             logger.warning("增强渲染 %s 失败：%s", url, exc)
             result.js_urls = list(dict.fromkeys(js_urls))
             result.blocked_urls = list(dict.fromkeys(blocked))
+            result.xhr = xhr
         finally:
             try:
                 await context.close()
@@ -516,6 +728,22 @@ class Renderer:
             return collected
         except Exception:  # noqa: BLE001
             return []
+
+    async def _collect_taint(self, page) -> list[dict]:
+        """读取运行时数据流记录。
+
+        页面已被关掉、导航到别处或 Hook 从未生效时返回空表——所有调用方都按
+        "没有运行时证据"处理，绝不因此把静态发现判成假阳性。运行时不说话不等于
+        凭证是假的，只等于这一层没看到。
+        """
+        try:
+            data = await page.evaluate("() => window.__fa_taint__ || []")
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("收集运行时污点记录失败：%s", exc)
+            return []
+        if not isinstance(data, list):
+            return []
+        return [d for d in data if isinstance(d, dict)]
 
     # ========== 第三层：全交互自动化 ==========
 

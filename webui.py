@@ -50,6 +50,15 @@ from core.orchestrator import Orchestrator
 from core.proxy_pool import ProxyPool
 from core.renderer import Renderer
 from storage.db import Store
+from storage.export import (
+    CONTENT_TYPES as EXPORT_CONTENT_TYPES,
+    FORMATS as EXPORT_FORMATS,
+    SCOPES as EXPORT_SCOPES,
+    build_targets,
+    export_bytes,
+    export_filename,
+    render_targets,
+)
 from storage.reporter import write_reports
 
 ROOT = Path(__file__).resolve().parent
@@ -108,6 +117,7 @@ class ScanState:
         self.logs: deque = deque(maxlen=400)
         self.findings: list = []
         self.endpoints: list = []
+        self.paths: list = []
         self.urls: list = []
         self.files: list = []          # 下载模式：已落盘文件清单
         self.report_dir: str = ""
@@ -115,6 +125,8 @@ class ScanState:
         self.db_path: str = ""         # 本任务独占的状态库（任务间不共享，重开即全新）
         self.error: str = ""
         self.orch: Orchestrator | None = None
+        # 审计模式勾选「同时保存前端代码」：只影响落盘，不影响审计流水线。
+        self.save_files = False
         self.thread: threading.Thread | None = None
         # 取消请求：在 orch 尚未建好（线程启动窗口）时也能被 _async 读到并立即执行
         self.cancel_requested = False
@@ -143,6 +155,7 @@ class ScanState:
         s.setdefault("discovered", 0)
         s.setdefault("pending", 0)
         s.setdefault("downloaded", 0)
+        s.setdefault("paths", 0)
         s.setdefault("download_failed", 0)
         done = int(s.get("total_nodes", 0) or 0)
         queued = int(s.get("pending", 0) or 0)
@@ -162,6 +175,7 @@ class ScanState:
         s["scan_id"] = self.scan_id
         s["mode"] = self.mode
         s["download_dir"] = self.download_dir
+        s["save_files"] = self.save_files
         s["report_dir"] = self.report_dir
         s["cancel_requested"] = self.cancel_requested
         s["abandoned"] = self.abandoned
@@ -201,6 +215,7 @@ class ScanManager:
             state.scan_id = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4]
             state.params = params
             state.mode = "download" if params.get("mode") == "download" else "audit"
+            state.save_files = state.mode == "download" or bool(params.get("save_files"))
             state.status = "running"
             state.started_monotonic = time.monotonic()
             self.state = state
@@ -343,6 +358,7 @@ class ScanManager:
         # 基于全局配置深拷贝后用 UI 参数覆盖
         cfg = self.base_cfg.model_copy(deep=True)
         download_only = state.mode == "download"
+        save_files = (not download_only) and bool(params.get("save_files"))
         cfg.scan.max_depth = int(params.get("depth", cfg.scan.max_depth))
         cfg.scan.concurrency = int(params.get("concurrency", cfg.scan.concurrency))
         cfg.scan.per_domain_qps = float(params.get("qps", cfg.scan.per_domain_qps))
@@ -434,9 +450,13 @@ class ScanManager:
         state.db_path = db_path
         cfg.storage.output_dir = f"reports-ui/{state.scan_id}"
 
-        # 下载模式输出目录：沿用 _url_to_filepath 结构（<dir>/<host>/<path>）
-        if download_only:
-            out = str(params.get("out_dir", "") or "").strip() or "downloads-ui"
+        # 下载 / 审计+保存 共用一个输出目录：沿用 _url_to_filepath 结构
+        # （<dir>/<host>/<path>）。审计模式留空时按任务号分目录，
+        # 避免多次任务的同名文件互相覆盖。
+        if download_only or save_files:
+            out = str(params.get("out_dir", "") or "").strip()
+            if not out:
+                out = "downloads-ui" if download_only else f"downloads-audit/{state.scan_id}"
             dl_dir = Path(out)
             if not dl_dir.is_absolute():
                 dl_dir = (ROOT / dl_dir).resolve()
@@ -457,8 +477,14 @@ class ScanManager:
         orch = Orchestrator(cfg, store, fetcher, auditor, dedup)
         if download_only:
             orch.download_only = True
+        if download_only or save_files:
             orch.download_dir = Path(state.download_dir)
+        if save_files:
+            orch.save_files = True
         state.orch = orch
+        if save_files:
+            state.logs.append(
+                f"[*] 审计同时保存前端代码：{state.download_dir}（审计流程不受影响）")
         # 渲染与 TLS 是"开了却没生效"最容易困惑的两项，开工前明确讲清状态
         if not cfg.scan.render_enabled:
             state.logs.append("[*] 增强渲染：关闭（纯 httpx 模式）")
@@ -512,6 +538,11 @@ class ScanManager:
                 state.files = self._collect_files(state.download_dir)
                 state.report_dir = await self._write_download_manifest(state)
             else:
+                # 审计+保存：文件清单与 _manifest.json 是附加产物，
+                # 写失败不影响审计报告本身。
+                if save_files:
+                    state.files = self._collect_files(state.download_dir)
+                    await self._write_download_manifest(state)
                 # 取消后仍落一份报告：已抓到的发现不白费；失败不影响终态判定
                 try:
                     out = await write_reports(cfg, store, summary)
@@ -526,12 +557,19 @@ class ScanManager:
             else:
                 state.logs.append(f"[*] 扫描{state.status}：{state.summary.get('findings',0)} 条发现，"
                                   f"{state.summary.get('endpoints',0)} 个接口")
+                if save_files:
+                    state.logs.append(
+                        f"[*] 前端代码已保存：{summary.downloaded} 个文件 → {state.download_dir}")
             if state.status == "cancelled":
                 state.logs.append("[*] 任务已结束，现在可以重新选择模式/参数后直接开始新任务")
         except asyncio.CancelledError:
             state.status = "cancelled"
-            if download_only and state.download_dir:
+            if (download_only or save_files) and state.download_dir:
                 state.files = self._collect_files(state.download_dir)
+            try:
+                await self._materialize(state, store)
+            except Exception:  # noqa: BLE001
+                pass
         finally:
             await fetcher.close()
             await orch.renderer.close()
@@ -565,7 +603,8 @@ class ScanManager:
         d = Path(state.download_dir)
         total = sum(r["size"] for r in state.files)
         manifest = {
-            "mode": "download",
+            "mode": state.mode,
+            "save_files": state.save_files,
             "scan_id": state.scan_id,
             "output_dir": str(d),
             "file_count": len(state.files),
@@ -591,6 +630,8 @@ class ScanManager:
                 state.findings = await store.all_findings()
             if st["endpoints"] != len(state.endpoints):
                 state.endpoints = await store.all_endpoints()
+            if st.get("paths", 0) != len(state.paths):
+                state.paths = await store.all_paths()
             if st["urls"] != len(state.urls):
                 state.urls = await store.all_urls()
         except Exception:  # noqa: BLE001
@@ -646,6 +687,8 @@ MIME = {
     ".css": "text/css; charset=utf-8",
     ".md": "text/markdown; charset=utf-8",
     ".json": "application/json; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
+    ".csv": "text/csv; charset=utf-8",
 }
 
 
@@ -709,15 +752,19 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"findings": MGR.state.findings})
         if path == "/api/scan/endpoints":
             return self._json({"endpoints": MGR.state.endpoints})
+        if path == "/api/scan/export":
+            return self._serve_paths_export(u)
         if path == "/api/scan/urls":
             return self._json({"urls": MGR.state.urls})
         if path == "/api/scan/files":
             # 下载模式：实时枚举落盘文件（运行中也能看进度）
             rows = MGR.state.files
-            if MGR.state.mode == "download" and MGR.state.download_dir:
+            if (MGR.state.mode == "download" or MGR.state.save_files) and MGR.state.download_dir:
                 if MGR.state.status in ACTIVE_STATUSES:
                     rows = ScanManager._collect_files(MGR.state.download_dir)
             return self._json({"files": rows, "dir": MGR.state.download_dir})
+        if path == "/api/scan/files/export":
+            return self._serve_files_export(u)
         if path == "/api/scan/report":
             fmt = parse_qs(u.query).get("format", ["md"])[0]
             return self._serve_report(fmt)
@@ -806,6 +853,48 @@ class Handler(BaseHTTPRequestHandler):
             if notes:
                 res["notice"] = "；".join(notes)
         self._json(res, 200 if "error" not in res else 409)
+
+    def _serve_paths_export(self, u) -> None:
+        """导出从代码里发现的路径清单（TXT / CSV / JSON）。"""
+        q = parse_qs(u.query)
+        scope = (q.get("scope", ["all"])[0] or "all").lower()
+        fmt = (q.get("format", ["txt"])[0] or "txt").lower()
+        if scope not in EXPORT_SCOPES or fmt not in EXPORT_FORMATS:
+            return self._json({
+                "error": f"不支持的导出参数：scope={scope} format={fmt}"
+            }, 400)
+        targets = build_targets(MGR.state.paths, MGR.state.endpoints)
+        if not targets:
+            return self._json({"error": "尚无路径数据，请先运行一次审计"}, 404)
+        text = render_targets(targets, scope, fmt)
+        self._send(
+            export_bytes(text, fmt), EXPORT_CONTENT_TYPES[fmt],
+            attachment=export_filename(scope, fmt),
+        )
+
+    def _serve_files_export(self, u) -> None:
+        """导出落盘文件清单（下载模式与审计+保存共用）。"""
+        fmt = (parse_qs(u.query).get("format", ["json"])[0] or "json").lower()
+        if fmt not in ("json", "txt"):
+            return self._json({"error": "格式只支持 json / txt"}, 400)
+        if not MGR.state.download_dir:
+            return self._json({"error": "当前任务没有保存文件清单"}, 404)
+        files = MGR.state.files or ScanManager._collect_files(MGR.state.download_dir)
+        if fmt == "txt":
+            body = "\n".join(
+                f'{r.get("size", 0)}\t{r.get("path", "")}' for r in files
+            )
+            return self._send(body.encode("utf-8"), MIME[".txt"], attachment="files.txt")
+        manifest = {
+            "mode": MGR.state.mode,
+            "scan_id": MGR.state.scan_id,
+            "output_dir": MGR.state.download_dir,
+            "file_count": len(files),
+            "total_bytes": sum(int(r.get("size") or 0) for r in files),
+            "files": files,
+        }
+        self._send(json.dumps(manifest, ensure_ascii=False, indent=2).encode(),
+                   MIME[".json"], attachment="files.json")
 
     def _serve_report(self, fmt: str) -> None:
         # 下载模式没有审计报告，导出落盘清单（_manifest.json）

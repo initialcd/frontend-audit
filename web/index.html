@@ -128,9 +128,9 @@
 
       <!-- 仅下载模式：输出目录 -->
       <div class="form-row" id="row-outdir" style="display:none">
-        <label>下载输出目录</label>
+        <label id="outdir-label">下载输出目录</label>
         <input type="text" id="out_dir" placeholder="downloads-ui">
-        <div class="hint">相对路径以工具根目录为基准；落盘结构为 &lt;目录&gt;/&lt;主机名&gt;/&lt;URL路径&gt;</div>
+        <div class="hint" id="outdir-hint">相对路径以工具根目录为基准；落盘结构为 &lt;目录&gt;/&lt;主机名&gt;/&lt;URL路径&gt;</div>
       </div>
 
       <!-- 审计模式专属 -->
@@ -145,6 +145,14 @@
           <input type="checkbox" id="audit_json">
           <label for="audit_json" style="margin:0">JSON 内容也送 LLM 审计（默认关，省 token）</label>
         </div>
+      </div>
+      <div class="form-row audit-only" style="display:none">
+        <div class="check">
+          <input type="checkbox" id="save_files">
+          <label for="save_files" style="margin:0">同时保存前端代码（审计照常，额外落盘一份）</label>
+        </div>
+        <div class="hint">抓到的 HTML / JS / JSON / sourcemap 会按 &lt;目录&gt;/&lt;主机名&gt;/&lt;URL路径&gt;
+          落盘；任务结束后在「文件」选项卡查看与导出清单。留空目录时按任务号分目录，避免多次任务互相覆盖</div>
       </div>
 
       <div class="offline-note" id="offline-note" style="display:none">
@@ -219,6 +227,7 @@
           <div class="metric" id="card-downloaded"><div class="k">已落盘</div><div class="v" id="m-downloaded">0</div></div>
           <div class="metric audit-only" style="display:none"><div class="k">审计发现</div><div class="v" id="m-findings">0</div></div>
           <div class="metric audit-only" style="display:none"><div class="k">接口探测</div><div class="v" id="m-endpoints">0</div></div>
+          <div class="metric audit-only" style="display:none"><div class="k">候选路径</div><div class="v" id="m-paths">0</div></div>
           <div class="metric audit-only" style="display:none"><div class="k">LLM 调用</div><div class="v" id="m-llm">0</div></div>
           <div class="metric"><div class="k">并发 / 深度</div><div class="v" id="m-conc" style="font-size:16px">0/0</div></div>
           <div class="metric"><div class="k">跳过(域/重/预算)</div><div class="v" id="m-skip">0/0/0</div></div>
@@ -242,6 +251,17 @@
 
       <!-- 接口（审计） -->
       <div id="tab-endpoints" class="tab-pane audit-only">
+        <div class="dl-row" id="export-row">
+          <select id="export-scope" title="导出范围">
+            <option value="all">全部路径</option>
+            <option value="api">仅接口（API 形态）</option>
+            <option value="source">仅源码 / 脚本</option>
+          </select>
+          <button class="ghost" type="button" onclick="dlEndpoints('txt')" disabled>导出 URL (TXT)</button>
+          <button class="ghost" type="button" onclick="dlEndpoints('csv')" disabled>导出 CSV</button>
+          <button class="ghost" type="button" onclick="dlEndpoints('json')" disabled>导出 JSON</button>
+          <span class="hint" id="export-hint">运行一次审计后可导出；TXT 每行一个 URL，可直接喂给 nuclei / ffuf / Burp</span>
+        </div>
         <table>
           <thead><tr><th>接口</th><th>GET</th><th>OPTIONS</th><th>POST</th><th>CORS</th></tr></thead>
           <tbody id="tb-endpoints"></tbody>
@@ -260,8 +280,8 @@
       <div id="tab-files" class="tab-pane file-only">
         <div class="dl-row">
           <span class="hint" id="files-dir"></span>
-          <button class="ghost" onclick="dl('json')">导出清单 JSON</button>
-          <button class="ghost" onclick="dl('txt')">导出清单 TXT</button>
+          <button class="ghost" onclick="dlFiles('json')">导出清单 JSON</button>
+          <button class="ghost" onclick="dlFiles('txt')">导出清单 TXT</button>
         </div>
         <table>
           <thead><tr><th>相对路径</th><th>大小</th></tr></thead>
