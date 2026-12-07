@@ -5,11 +5,17 @@ let currentStatus = "idle";
 let currentScanId = "";        // 当前展示的任务号：一旦变化就清空结果区，避免新旧任务串台
 let cancelSince = 0;           // 进入"取消中"的时间戳，用于判断是否卡住
 let liveMode = "";             // 当前正在跑的任务实际使用的模式
+let restoredModeApplied = "";  // 已为哪个恢复来源对齐过界面模式（每个来源只对齐一次）
 let lastLiveLoad = 0; // 运行中结果表刷新的节流时间戳（2s 一次，避免大表高频重建）
 let llmAvailable = false;
 let renderReady = false;      // Playwright 是否真的可用（不可用时渲染选项形同虚设）
 let currentMode = "download"; // download | audit
 let liveSaveFiles = false;    // 当前运行/最近一次任务是否在审计时落盘前端代码
+let restoreDismissed = false; // 用户点过「知道了」，本次历史结果提示条不再自动弹出
+let restoreMsg = "";          // 「重新载入磁盘结果」的失败原因 / 成功回执，优先于默认来源文案显示
+let restoreMsgErr = false;    // restoreMsg 是不是错误（决定提示条文字颜色）
+let lastStatus = null;        // 最近一次 /api/scan/status 的快照，供提示条在轮询之外重算用
+const RESTORE_LOADING = "正在重新扫描磁盘并载入历史结果…";
 
 const ACTIVE = ["running", "paused", "cancelling"];
 const isActive = (s) => ACTIVE.includes(s);
@@ -92,6 +98,9 @@ async function init() {
   } catch (e) {
     setStatus("加载配置失败：" + e, true);
   }
+  // 页面加载后必须自己拉一次状态：否则刷新页面时轮询根本没启动，
+  // 结果表是空的、导出按钮停在 HTML 里的 disabled 初值——任务明明跑完了也导不出来。
+  ensurePolling();
 }
 
 function syncAuditJson() {
@@ -438,6 +447,7 @@ $("reset").addEventListener("click", async () => {
 async function poll() {
   try {
     const s = await fetchJSON("/api/scan/status");
+    lastStatus = s;
     currentStatus = s.status;
     $("m-nodes").textContent = s.total_nodes ?? 0;
     $("m-discovered").textContent = `${s.discovered ?? 0}/${s.pending ?? 0}`;
@@ -471,11 +481,6 @@ async function poll() {
     setTabCount("endpoints", s.endpoints ?? 0);
     setTabCount("nodes", s.total_nodes ?? 0);
     if (s.mode === "download") setTabCount("files", s.downloaded ?? 0);
-    const hasExport = (s.paths ?? 0) > 0 || (s.endpoints ?? 0) > 0;
-    document.querySelectorAll("#export-row button").forEach((b) => { b.disabled = !hasExport; });
-    $("export-hint").textContent = hasExport
-      ? `已收录 ${s.paths ?? 0} 条候选路径；TXT 每行一个 URL，可直接喂给 nuclei / ffuf / Burp`
-      : "运行一次审计后可导出；TXT 每行一个 URL，可直接喂给 nuclei / ffuf / Burp";
 
     // 换任务了（取消/复位后重开）：清空结果区与计时，避免上一个任务的数据串进来
     if (s.scan_id !== currentScanId) {
@@ -485,8 +490,23 @@ async function poll() {
         resetResultViews();
       }
     }
+    // 导出可用性：只要抓到过节点、发现过路径或探过接口，就允许导出。
+    // 不要求任务结束——运行中导出的是「当前已有」的快照，用完可以再导一次。
+    // 必须排在 resetResultViews() 之后：首次轮询时扫描号从空变成旧任务号会触发复位，
+    // 复位会把三条导出条全部禁用；若先设置再复位，刚点亮的按钮会被一起擦掉，
+    // 表现为「任务早已跑完、刷新页面后导出按钮仍是灰的」。
+    syncExportRows(s);
+    // 历史结果提示：结果来自磁盘上的旧任务时，明确告诉用户这批数不是本次跑出来的
+    syncRestoreBanner(s);
     liveMode = s.mode || liveMode;
     liveSaveFiles = s.mode === "download" || !!s.save_files;
+    // 恢复的历史结果是审计跑出来的，而界面默认停在「仅下载」：不把模式对上的话，
+    // 发现/接口两个 tab 是 display:none，数据明明在库里，用户却找不到入口。
+    // 每个来源只对齐一次，之后用户手选什么就是什么，不会被轮询反复改回来。
+    if (s.restored && s.mode && restoredModeApplied !== (s.restored_from || "disk")) {
+      restoredModeApplied = s.restored_from || "disk";
+      if (s.mode !== currentMode) applyMode(s.mode);
+    }
     syncFileVisibility();
 
     // 动态结果：运行中（含暂停/取消中）每 2s 渐进刷新结果表，
@@ -518,7 +538,9 @@ async function poll() {
     if (terminal) {
       clearInterval(pollTimer);
       pollTimer = null;
-      if (s.status === "done") switchTab("findings");
+      // 只在「发现」tab 真的可见时才自动跳过去：下载模式、以及恢复态下前几帧
+      // .audit-only 还没解开时，硬切会把正在显示的进度页顶掉，页面看起来像空白。
+      if (s.status === "done" && tabVisible("findings")) switchTab("findings");
     }
   } catch (e) {
     console.error(e);
@@ -553,7 +575,9 @@ async function loadResults() {
     renderFindings(f.findings || []);
     renderEndpoints(e.endpoints || []);
     renderNodes(n.urls || []);
-    if (currentMode === "download") {
+    // 「文件」页在两种情况下都有内容：仅下载模式，以及审计模式勾了「同时保存前端代码」。
+    // 原判断只看 currentMode，审计+保存时文件页明明有落盘源码却一直显示「暂无文件」。
+    if (currentMode === "download" || liveSaveFiles) {
       const fl = await fetchJSON("/api/scan/files");
       $("files-dir").textContent = fl.dir ? "输出目录：" + fl.dir : "";
       renderFiles(fl.files || []);
@@ -625,14 +649,23 @@ function renderNodes(rows) {
 // ---------- 下载 ----------
 function dl(fmt) { window.location.href = "/api/scan/report?format=" + fmt; }
 
-// 路径清单导出：scope=all/api/source，fmt=txt/csv/json
-function dlEndpoints(fmt) {
-  const scope = $("export-scope").value;
+// 路径清单导出：scope=all/node/api/source/page/asset，fmt=txt/csv/json
+function dlScope(scope, fmt) {
   window.location.href = "/api/scan/export?scope=" + encodeURIComponent(scope) +
     "&format=" + encodeURIComponent(fmt);
 }
+
+// 进度页导出条：范围取下拉框，格式取按钮
+function dlEndpoints(fmt) {
+  dlScope($("export-scope").value, fmt);
+}
 function dlFiles(fmt) {
   window.location.href = "/api/scan/files/export?format=" + encodeURIComponent(fmt);
+}
+
+// 打包下载落盘的前端代码：解压即可对着源码复核 / 跑 AST 与污点分析
+function dlZip() {
+  window.location.href = "/api/scan/files/zip";
 }
 
 // ---------- 工具 ----------
@@ -691,10 +724,129 @@ function resetResultViews() {
   $("progress-fill").style.width = "0%";
   $("progress-text").textContent = "0% · 完成 0 / 排队 0 / 发现 0";
   ["findings", "endpoints", "nodes", "files"].forEach((n) => setTabCount(n, 0));
-  document.querySelectorAll("#export-row button").forEach((b) => { b.disabled = true; });
-  $("export-hint").textContent =
-    "运行一次审计后可导出；TXT 每行一个 URL，可直接喂给 nuclei / ffuf / Burp";
+  syncExportRows({ paths: 0, endpoints: 0, total_nodes: 0 });
+  // 新任务开跑：上一次的历史结果提示与错误都不该留在界面上
+  restoreDismissed = false;
+  restoreMsg = "";
+  restoreMsgErr = false;
+  // 恢复态模式对齐是一次性动作：新任务起来后必须允许下一批历史结果重新对齐
+  restoredModeApplied = "";
+  $("restore-banner").style.display = "none";
 }
+
+// 三个页面各有一条导出条，各自按「本页到底有没有数据」决定按钮能不能点：
+// - 进度页（#export-row）：六种范围任选，只要有任何一类数据即可用；
+// - 接口页（#endpoint-export-row）：只导 api 视图，没有接口探测结果就禁用，
+//   否则点了会拿到一个空文件，用户以为导出来了其实一条没有；
+// - 节点页（#node-export-row）：只导真正抓过的节点，total_nodes 为 0 时禁用。
+function syncExportRows(s) {
+  const paths = s.paths ?? 0;
+  const endpoints = s.endpoints ?? 0;
+  const nodes = s.total_nodes ?? 0;
+  // 历史结果后缀：原句一字不改，只在末尾追加一句来源说明，避免用户把旧数据当本次跑出来的
+  const suffix = s.restored ? "（历史结果，非本次运行）" : "";
+  const setEnabled = (sel, on) => {
+    document.querySelectorAll(sel + " button:not([data-always])").forEach((b) => { b.disabled = !on; });
+  };
+  setEnabled("#export-row", paths > 0 || endpoints > 0 || nodes > 0);
+  setEnabled("#endpoint-export-row", endpoints > 0);
+  setEnabled("#node-export-row", nodes > 0);
+
+  const hint = $("export-hint");
+  if (hint) {
+    hint.textContent = (paths > 0 || endpoints > 0 || nodes > 0)
+      ? `可导出：候选路径 ${paths} 条 / 接口 ${endpoints} 个 / 已抓节点 ${nodes} 个`
+        + "；TXT 每行一个 URL，可直接喂给 nuclei / ffuf / Burp" + suffix
+      : "运行中即可导出当前已有结果；TXT 每行一个 URL，可直接喂给 nuclei / ffuf / Burp" + suffix;
+  }
+  const ehint = $("endpoint-export-hint");
+  if (ehint) {
+    ehint.textContent = endpoints > 0
+      ? `本页可导出接口 ${endpoints} 条（METHOD 探测结果，CSV 带 GET/OPTIONS/POST 状态码与 CORS）` + suffix
+      : "还没有接口探测结果（下载模式不探接口），跑一次审计后即可导出" + suffix;
+  }
+  const nhint = $("node-export-hint");
+  if (nhint) {
+    nhint.textContent = nodes > 0
+      ? `本页可导出节点 ${nodes} 条（真正抓过的 URL，含抓取失败）；CSV 带状态码、响应大小与深度` + suffix
+      : "还没有抓取节点，跑一次任务后即可导出（下载模式与审计模式都会产生节点）" + suffix;
+  }
+}
+
+// ---------- 历史结果提示条（进程重启 / 任务重开后从磁盘恢复的数据） ----------
+// 恢复出来的结果和本次运行的结果长得一模一样，导出按钮也是亮的，用户分不清这批数是什么时候的。
+// 所以只要 status.restored 为真，就在进度页顶部挂一条说明，并给一个「重新载入磁盘结果」的入口。
+function syncRestoreBanner(s) {
+  const banner = $("restore-banner");
+  const text = $("restore-banner-text");
+  if (!banner || !text) return;
+  // 重载的失败原因 / 成功回执优先级最高：这时不管 status 怎么说都要让用户看到
+  if (restoreMsg) {
+    text.textContent = restoreMsg;
+    text.style.color = restoreMsgErr ? "var(--err)" : "var(--ok)";
+    banner.style.display = "";
+    return;
+  }
+  if (!s || !s.restored || restoreDismissed) {
+    banner.style.display = "none";
+    return;
+  }
+  const from = s.restored_from ? String(s.restored_from) : "磁盘上的历史任务";
+  text.style.color = "";
+  text.textContent = "当前结果为磁盘上的历史数据（来源：" + from
+    + "），可直接导出；开始新任务会替换这些视图";
+  banner.style.display = "";
+}
+
+// 「知道了」：只藏起提示条，不动数据——导出按钮保持可用
+function dismissRestoreBanner() {
+  restoreDismissed = true;
+  restoreMsg = "";
+  restoreMsgErr = false;
+  $("restore-banner").style.display = "none";
+}
+
+// 「重新载入磁盘结果」：让后端重新扫一遍磁盘库与 full.json 再灌进内存。
+// 失败不弹 alert（弹窗会挡住正在轮询的页面），直接把原因写在提示条里。
+async function reloadFromDisk() {
+  const text = $("restore-banner-text");
+  restoreMsg = "";
+  restoreMsgErr = false;
+  $("restore-banner").style.display = "";
+  text.style.color = "";
+  text.textContent = RESTORE_LOADING;
+
+  let res = null;
+  try {
+    res = await fetchJSON("/api/scan/restore", { method: "POST" });
+  } catch (e) {
+    restoreMsg = "重新载入磁盘结果失败：" + e;
+    restoreMsgErr = true;
+    syncRestoreBanner(lastStatus);
+    return;
+  }
+  if (!res || res.error) {
+    restoreMsg = "重新载入磁盘结果失败：" + ((res && res.error) || "接口没有返回结果");
+    restoreMsgErr = true;
+    syncRestoreBanner(lastStatus);
+    return;
+  }
+
+  restoreDismissed = false;
+  // 刷新一次视图：导出条、三条 hint、提示条都由 poll 重算
+  await poll();
+  // 后端没在 status 里标 restored（或这轮状态没拉下来）时，提示条还停在「正在…」上：
+  // 至少把这次载入的条数回执出来，别让用户以为点了没反应
+  const banner = $("restore-banner");
+  if (banner.style.display === "none" || $("restore-banner-text").textContent === RESTORE_LOADING) {
+    restoreMsg = "已从磁盘载入：候选路径 " + (res.paths ?? 0) + " 条 / 接口 " + (res.endpoints ?? 0)
+      + " 个 / 已抓节点 " + (res.urls ?? 0) + " 个 / 发现 " + (res.findings ?? 0)
+      + " 条（来源：" + (res.from || "磁盘") + "），可直接导出";
+    restoreMsgErr = false;
+    syncRestoreBanner(lastStatus);
+  }
+}
+
 function setStatus(text, isError) {
   const el = $("m-status");
   el.textContent = text;
@@ -702,6 +854,12 @@ function setStatus(text, isError) {
 }
 function switchTab(name) {
   document.querySelector(`.tab[data-tab="${name}"]`).click();
+}
+// tab 是否真的能被用户点到：元素自身及其祖先都没有 display:none。
+// 直接用 offsetParent 判断，不依赖样式表里是哪条规则把它藏起来的。
+function tabVisible(name) {
+  const t = document.querySelector(`.tab[data-tab="${name}"]`);
+  return !!(t && t.offsetParent !== null);
 }
 const TAB_LABELS = { progress: "进度", findings: "发现", endpoints: "接口", nodes: "节点", files: "文件" };
 function setTabCount(name, n) {

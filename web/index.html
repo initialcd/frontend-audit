@@ -148,11 +148,12 @@
       </div>
       <div class="form-row audit-only" style="display:none">
         <div class="check">
-          <input type="checkbox" id="save_files">
-          <label for="save_files" style="margin:0">同时保存前端代码（审计照常，额外落盘一份）</label>
+          <input type="checkbox" id="save_files" checked>
+          <label for="save_files" style="margin:0">同时保存前端代码（默认开：审计照常跑，额外落盘一份源码）</label>
         </div>
         <div class="hint">抓到的 HTML / JS / JSON / sourcemap 会按 &lt;目录&gt;/&lt;主机名&gt;/&lt;URL路径&gt;
-          落盘；任务结束后在「文件」选项卡查看与导出清单。留空目录时按任务号分目录，避免多次任务互相覆盖</div>
+          落盘；任务结束后在「文件」选项卡查看与导出清单。留空目录时按任务号分目录，避免多次任务互相覆盖。
+          这一步不影响审计结论，只是把审计用过的代码留一份，便于事后对着源码复核、跑 AST 与污点分析</div>
       </div>
 
       <div class="offline-note" id="offline-note" style="display:none">
@@ -207,6 +208,17 @@
       <button class="tab file-only" data-tab="files">文件</button>
     </div>
     <div class="tab-content">
+      <!-- 历史结果提示条：进程重启 / 任务重开后，结果是从磁盘库或 full.json 恢复的，
+           不是本次运行产生的。默认隐藏，由 syncRestoreBanner() 按 status.restored 开关。
+           必须放在 .tab-content 里但**不在任何 .tab-pane 内**：任务结束会自动跳到
+           「发现」页，挂在进度页里的提示条会跟着整个 pane 一起被隐藏，用户看不到。 -->
+      <div class="offline-note warn" id="restore-banner" style="display:none">
+        <div id="restore-banner-text">当前结果为磁盘上的历史数据，可直接导出；开始新任务会替换这些视图</div>
+        <div class="dl-row" style="margin:9px 0 0">
+          <button class="ghost" type="button" id="restore-reload" onclick="reloadFromDisk()">重新载入磁盘结果</button>
+          <button class="ghost" type="button" id="restore-dismiss" onclick="dismissRestoreBanner()">知道了</button>
+        </div>
+      </div>
       <!-- 进度 -->
       <div id="tab-progress" class="tab-pane active">
         <div class="progress-wrap">
@@ -219,6 +231,21 @@
           <label>深度 <input type="number" id="live-depth" min="0" max="20" value="5"></label>
           <button id="apply-config" class="ghost" type="button">应用配置</button>
           <span class="hint">运行中可随时改并发/深度并应用，无需重跑；暂停后修改更稳妥</span>
+        </div>
+        <!-- 导出条：常驻进度页，不随模式/选项卡隐藏。运行中也能导出「当前已有」的结果 -->
+        <div class="dl-row" id="export-row">
+          <select id="export-scope" title="导出范围">
+            <option value="all">全部路径（候选 + 实抓）</option>
+            <option value="node">仅已抓取节点（含失败）</option>
+            <option value="api">仅接口（API 形态）</option>
+            <option value="source">仅源码 / 脚本</option>
+            <option value="page">仅 HTML 页面</option>
+            <option value="asset">仅静态资源</option>
+          </select>
+          <button class="ghost" type="button" onclick="dlEndpoints('txt')" disabled>导出 URL (TXT)</button>
+          <button class="ghost" type="button" onclick="dlEndpoints('csv')" disabled>导出 CSV</button>
+          <button class="ghost" type="button" onclick="dlEndpoints('json')" disabled>导出 JSON</button>
+          <span class="hint" id="export-hint">运行中即可导出当前已有结果；TXT 每行一个 URL，可直接喂给 nuclei / ffuf / Burp</span>
         </div>
         <div class="metrics">
           <div class="metric"><div class="k">抓取节点</div><div class="v" id="m-nodes">0</div></div>
@@ -251,16 +278,12 @@
 
       <!-- 接口（审计） -->
       <div id="tab-endpoints" class="tab-pane audit-only">
-        <div class="dl-row" id="export-row">
-          <select id="export-scope" title="导出范围">
-            <option value="all">全部路径</option>
-            <option value="api">仅接口（API 形态）</option>
-            <option value="source">仅源码 / 脚本</option>
-          </select>
-          <button class="ghost" type="button" onclick="dlEndpoints('txt')" disabled>导出 URL (TXT)</button>
-          <button class="ghost" type="button" onclick="dlEndpoints('csv')" disabled>导出 CSV</button>
-          <button class="ghost" type="button" onclick="dlEndpoints('json')" disabled>导出 JSON</button>
-          <span class="hint" id="export-hint">运行一次审计后可导出；TXT 每行一个 URL，可直接喂给 nuclei / ffuf / Burp</span>
+        <div class="dl-row" id="endpoint-export-row">
+          <button class="ghost" type="button" onclick="dlScope('api','txt')" disabled>导出接口 URL (TXT)</button>
+          <button class="ghost" type="button" onclick="dlScope('api','csv')" disabled>导出接口 CSV</button>
+          <button class="ghost" type="button" onclick="dlScope('api','json')" disabled>导出接口 JSON</button>
+          <button class="ghost" type="button" data-always="1" onclick="switchTab('progress')">更多范围</button>
+          <span class="hint" id="endpoint-export-hint">本页导出只取「接口形态」的 URL；要连源码 / 页面 / 资源一起导，点「更多范围」到进度页换</span>
         </div>
         <table>
           <thead><tr><th>接口</th><th>GET</th><th>OPTIONS</th><th>POST</th><th>CORS</th></tr></thead>
@@ -270,18 +293,30 @@
 
       <!-- 节点 -->
       <div id="tab-nodes" class="tab-pane">
+        <div class="dl-row" id="node-export-row">
+          <button class="ghost" type="button" onclick="dlScope('node','txt')" disabled>导出节点 URL (TXT)</button>
+          <button class="ghost" type="button" onclick="dlScope('node','csv')" disabled>导出节点 CSV</button>
+          <button class="ghost" type="button" onclick="dlScope('node','json')" disabled>导出节点 JSON</button>
+          <button class="ghost" type="button" onclick="dlScope('all','csv')" disabled>导出全量 CSV</button>
+          <span class="hint" id="node-export-hint">节点导出取这张表里的「真正抓过的 URL」，含抓取失败（status=0）的那批；CSV 带状态码、响应大小与深度</span>
+        </div>
         <table>
           <thead><tr><th>URL</th><th>状态</th><th>类型</th><th>大小</th><th>深度</th></tr></thead>
           <tbody id="tb-nodes"></tbody>
         </table>
       </div>
 
-      <!-- 文件（仅下载） -->
+      <!-- 文件（下载 / 审计+保存） -->
       <div id="tab-files" class="tab-pane file-only">
         <div class="dl-row">
           <span class="hint" id="files-dir"></span>
+          <button class="primary" type="button" onclick="dlZip()">打包下载全部代码 (ZIP)</button>
           <button class="ghost" onclick="dlFiles('json')">导出清单 JSON</button>
           <button class="ghost" onclick="dlFiles('txt')">导出清单 TXT</button>
+        </div>
+        <div class="hint" style="margin:-4px 0 8px">
+          打包下载会把 &lt;目录&gt;/&lt;主机名&gt;/&lt;URL路径&gt; 的原样结构压进一个 zip，
+          解压后即可直接对着源码复核、跑 AST 与污点分析
         </div>
         <table>
           <thead><tr><th>相对路径</th><th>大小</th></tr></thead>

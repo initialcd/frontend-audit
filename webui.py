@@ -14,11 +14,15 @@ import asyncio
 import dataclasses
 import json
 import logging
+import shutil
+import socket
 import sys
+import tempfile
 import threading
 import time
 import traceback
 import uuid
+import zipfile
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -64,8 +68,22 @@ from storage.reporter import write_reports
 ROOT = Path(__file__).resolve().parent
 WEB = ROOT / "web"
 LOGIN_STATE = ROOT / "login_state.json"
+# 打包前端代码时先落临时文件，避免把几百 MB 全读进内存
+TEMP_DIR = Path(tempfile.gettempdir())
 
 logger = logging.getLogger("webui")
+
+
+def _port_is_reachable(host: str, port: int) -> bool:
+    """检查端口是否已有 TCP 服务可连接。"""
+    if port <= 0:
+        return False
+    probe_host = "127.0.0.1" if host in {"0.0.0.0", "::"} else host
+    try:
+        with socket.create_connection((probe_host, port), timeout=0.25):
+            return True
+    except OSError:
+        return False
 
 
 # ---------- 日志缓冲 ----------
@@ -103,6 +121,55 @@ def _state_age_days(saved_at: str) -> int:
         return 0
 
 
+def _sid_from_name(path: Path) -> str:
+    """从 `state-ui-<scan_id>.db` 里抠出批次号；名字不合规返回空串。
+
+    为什么不用库里 `meta.active_scan`：那是"最后一次写入者"。同一个进程里
+    续跑过、或旧库被新 Store 打开过，值就和文件名不一致了；而
+    `reports-ui/<scan_id>/`、`downloads-audit/<scan_id>/` 都是按**文件名**
+    建的目录，认错了批次号就找不到代码与报告（表现：数据能看，ZIP 与报告
+    全 404）。
+    """
+    name = path.name
+    prefix, suffix = "state-ui-", ".db"
+    if name.startswith(prefix) and name.endswith(suffix):
+        return name[len(prefix):-len(suffix)]
+    return ""
+
+
+def _sid_from_path(path: Path) -> str:
+    """从 `reports-ui/<scan_id>/<stamp>/full.json` 里抠出批次号。"""
+    parts = path.parts
+    if len(parts) >= 3 and parts[-3] != "":
+        return parts[-3]
+    return ""
+
+
+def _run_sync(coro):
+    """把协程在同步上下文里跑完；当前线程已有 event loop 时开临时线程跑。
+
+    恢复逻辑要在 HTTP handler 线程里同步调用 `Store` 的 async 读取接口。
+    直接 `asyncio.run()` 在已有 loop 的线程里会抛 RuntimeError，被外层
+    try/except 吞掉后表现为"磁盘上明明有数据却恢复不出来"——最难查的一类。
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    box: dict = {}
+
+    def _worker() -> None:
+        try:
+            box["v"] = asyncio.run(coro)
+        except Exception:  # noqa: BLE001
+            box["v"] = None
+
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+    t.join()
+    return box.get("v")
+
+
 class ScanState:
     def __init__(self, scan_id: str = "", mode: str = "audit"):
         self.scan_id = scan_id
@@ -133,6 +200,10 @@ class ScanState:
         self.cancel_requested_at = 0.0
         # 被"强制复位"放弃：其线程继续自行收尾，但已不是当前任务，前端不再读它
         self.abandoned = False
+        # 内存为空、数据是从磁盘库 / full.json 捞回来的：界面要能分辨
+        # 「这批数是刚扫的」与「这批数是上次扫的」，否则用户会拿旧清单去打目标。
+        self.restored = False
+        self.restored_from = ""
 
     def live_snapshot(self) -> dict:
         # 运行中读 orchestrator 的实时计数器（跨线程读 int 字段，GIL 下安全）
@@ -179,6 +250,8 @@ class ScanState:
         s["report_dir"] = self.report_dir
         s["cancel_requested"] = self.cancel_requested
         s["abandoned"] = self.abandoned
+        s["restored"] = self.restored
+        s["restored_from"] = self.restored_from
         s["cancelling_seconds"] = (
             round(time.monotonic() - self.cancel_requested_at, 1)
             if self.status == "cancelling" and self.cancel_requested_at else 0
@@ -194,6 +267,8 @@ class ScanManager:
         self.state = ScanState()
         self.archived: list[dict] = []   # 被放弃任务的摘要（仅保留最近几条）
         self._lock = threading.RLock()
+        # 磁盘恢复失败后的冷却时间点：状态接口被高频轮询，不能每次都去 glob 磁盘
+        self._restore_cool = 0.0
 
     @property
     def running(self) -> bool:
@@ -215,7 +290,7 @@ class ScanManager:
             state.scan_id = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4]
             state.params = params
             state.mode = "download" if params.get("mode") == "download" else "audit"
-            state.save_files = state.mode == "download" or bool(params.get("save_files"))
+            state.save_files = state.mode == "download" or params.get("save_files", True) is not False
             state.status = "running"
             state.started_monotonic = time.monotonic()
             self.state = state
@@ -275,20 +350,219 @@ class ScanManager:
             st.orch.cancel(force=True)
         return st
 
-    def _cleanup_orphan_dbs_locked(self) -> None:
+    def _cleanup_orphan_dbs_locked(self, keep_recent: int = 5) -> None:
         """清理历史任务遗留的独立状态库；仍被旧线程占用的跳过（Windows 下删除会失败）。
 
         每个任务用 state-ui-<scan_id>.db，重开即全新库，绝不会把上一轮的
         URL 记录当成"已抓过"从而把新任务判成空跑。
+
+        早期实现是"非当前库一律 unlink"，后果是历史数据只活到下一次开跑：
+        进程一重启，上一轮的扫描结果既导不出也看不见。现在按 mtime 保留最近
+        ``keep_recent`` 个（当前任务的库无论多老都必须留下，否则正在跑的任务
+        会把自己的状态库删掉）。
         """
         keep = self.state.db_path
+        keepers: set[str] = set()
+        if keep:
+            keepers.add(Path(keep).name)
+        for p in self.recent_state_dbs(limit=keep_recent):
+            keepers.add(p.name)
         for p in Path(".").glob("state-ui-*.db*"):
-            if keep and str(p) == keep:
+            name = p.name
+            # SQLite 的 -wal / -shm 与主库同名前缀：主库留着时旁文件也不能删
+            stem = name.rsplit("-wal", 1)[0].rsplit("-shm", 1)[0]
+            if stem in keepers:
                 continue
             try:
                 p.unlink()
             except OSError:
                 pass
+
+    def recent_state_dbs(self, limit: int = 5) -> list[Path]:
+        """按 mtime 从新到旧列出磁盘上的任务状态库，默认最近 5 个。
+
+        只认 `.db` 主库：把 `-wal` / `-shm` 旁文件当成"一个任务"的话，恢复端会
+        挑中一个打不开的文件，然后判定"无数据可恢复"——表现仍是导出 404，
+        只是更难查。
+        """
+        rows: list[tuple[float, Path]] = []
+        for p in Path(".").glob("state-ui-*.db"):
+            try:
+                if p.is_file():
+                    rows.append((p.stat().st_mtime, p))
+            except OSError:
+                continue
+        rows.sort(key=lambda r: r[0], reverse=True)
+        return [p for _, p in rows][:max(1, int(limit))]
+
+    def _recent_full_jsons(self, limit: int = 5) -> list[Path]:
+        """兜底来源：`reports-ui/<scan_id>/<stamp>/full.json`，按 mtime 从新到旧。"""
+        rows: list[tuple[float, Path]] = []
+        base = Path("reports-ui")
+        if base.is_dir():
+            for p in base.glob("*/*/full.json"):
+                try:
+                    rows.append((p.stat().st_mtime, p))
+                except OSError:
+                    continue
+        rows.sort(key=lambda r: r[0], reverse=True)
+        return [p for _, p in rows][:max(1, int(limit))]
+
+    @staticmethod
+    async def _dump_store(path: Path) -> dict | None:
+        """打开一个状态库并把四个列表读出来；一条数据都没有则返回 None。"""
+        # readonly=True：恢复是只读操作，普通连接会写 journal_mode 与 meta.active_scan，
+        # 既抬高被读库的 mtime（打乱 recent_state_dbs 的排序），又留下 -wal/-shm。
+        store = Store(str(path), readonly=True)
+        try:
+            st = await store.stats()
+            if not any(st.get(k) for k in ("urls", "paths", "endpoints", "findings")):
+                return None
+            return {
+                # 批次号认文件名，不认库里的 meta.active_scan：后者是"最后一次
+                # 写入者"，与 reports-ui/<scan_id>/ 的目录名可能不一致。
+                "scan_id": _sid_from_name(path) or store.scan_id,
+                "summary": {},
+                "findings": await store.all_findings(),
+                "endpoints": await store.all_endpoints(),
+                "paths": await store.all_paths(),
+                "urls": await store.all_urls(),
+            }
+        finally:
+            store.close()
+
+    @staticmethod
+    def _load_full_json(path: Path) -> dict | None:
+        """读一份 full.json。结构见 storage/reporter.py：根下有 data，也可直接是 data。"""
+        try:
+            obj = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            return None
+        data = obj.get("data") if isinstance(obj, dict) and isinstance(obj.get("data"), dict) else obj
+        if not isinstance(data, dict):
+            return None
+        got = {
+            "scan_id": str(data.get("scan_id") or "") or _sid_from_path(path),
+            "summary": dict(data.get("summary") or {}),
+            "findings": data.get("findings") or [],
+            "endpoints": data.get("endpoints") or [],
+            "paths": data.get("paths") or [],
+            "urls": data.get("urls") or [],
+        }
+        if not any(got[k] for k in ("findings", "endpoints", "paths", "urls")):
+            return None
+        return got
+
+    def restore_from_disk(self, prefer: str = "") -> dict:
+        """把磁盘上的历史结果灌回内存，让导出与列表在重启后照常可用。
+
+        两个来源，按可靠性排序：
+
+        1. ``state-ui-<scan_id>.db``（SQLite 状态库）——四个列表都在，最全；
+        2. ``reports-ui/<scan_id>/<stamp>/full.json``——状态库被旧版清理逻辑删掉时的兜底。
+
+        任何一步失败都不抛异常：这个入口同时服务 ``/api/scan/export`` 与
+        ``/api/scan/status``，抛出去会让状态接口一起 500，刷新页面直接白屏，
+        比原来的 404 更难用。
+        """
+        zero = {"restored": False, "from": "", "scan_id": "", "mode": "",
+                "paths": 0, "endpoints": 0, "urls": 0, "findings": 0}
+        with self._lock:
+            # 运行中不许覆盖：正在写的结果比盘上的旧库权威
+            if self.state.status in ACTIVE_STATUSES:
+                return dict(zero)
+            candidates: list[Path] = []
+            if prefer:
+                p = Path(prefer)
+                if p.is_file():
+                    candidates.append(p)
+            else:
+                candidates.extend(self.recent_state_dbs())
+                candidates.extend(self._recent_full_jsons())
+            if not candidates:
+                return dict(zero)
+
+            data: dict | None = None
+            picked = candidates[0]
+            for cand in candidates:
+                try:
+                    got = (self._load_full_json(cand) if cand.suffix.lower() == ".json"
+                           else _run_sync(self._dump_store(cand)))
+                except Exception:  # noqa: BLE001
+                    got = None
+                if got:
+                    data, picked = got, cand
+                    break
+            if not data:
+                return dict(zero)
+
+            st = self.state
+            st.paths = list(data.get("paths") or [])
+            st.endpoints = list(data.get("endpoints") or [])
+            st.urls = list(data.get("urls") or [])
+            st.findings = list(data.get("findings") or [])
+            if data.get("scan_id"):
+                st.scan_id = str(data["scan_id"])
+            # 计数一律以"表里真有几行"为准：full.json 的 summary 是产出那一刻的数字，
+            # 与列表长度不一致时（例如被旧版过滤过），界面上的数字必须跟着表格走。
+            st.summary = dict(data.get("summary") or {})
+            st.summary.update({
+                "total_nodes": len(st.urls),
+                "paths": len(st.paths),
+                "endpoints": len(st.endpoints),
+                "findings": len(st.findings),
+            })
+            st.status = "done"
+            st.restored = True
+            st.restored_from = str(picked)
+            st.db_path = str(picked) if picked.suffix.lower() == ".db" else ""
+
+            # 顺手把产物目录也接上：文件页、ZIP 打包、报告下载都靠这两个字段，
+            # 不恢复的话"数据能看、代码与报告拿不到"。
+            st.download_dir = ""
+            for base in ("downloads-audit", "downloads-ui"):
+                d = Path(base) / st.scan_id if st.scan_id else None
+                if d and d.is_dir():
+                    st.download_dir = str(d)
+                    break
+            st.mode = "download" if st.download_dir.startswith("downloads-ui") else "audit"
+            st.save_files = bool(st.download_dir)
+            st.files = ScanManager._collect_files(st.download_dir) if st.download_dir else []
+            st.report_dir = ""
+            rep = Path("reports-ui") / st.scan_id if st.scan_id else None
+            if rep and rep.is_dir():
+                subs = sorted(d for d in rep.iterdir() if (d / "full.json").exists())
+                if subs:
+                    st.report_dir = str(subs[-1])
+
+            return {
+                "restored": True,
+                "from": str(picked),
+                "scan_id": st.scan_id,
+                "mode": st.mode,
+                "paths": len(st.paths),
+                "endpoints": len(st.endpoints),
+                "urls": len(st.urls),
+                "findings": len(st.findings),
+            }
+
+    def ensure_loaded(self, min_interval: float = 10.0) -> bool:
+        """内存空时补一次磁盘恢复；失败后 ``min_interval`` 秒内不再重试。
+
+        状态接口每 1–2 秒被轮询一次，没有这个冷却的话，盘上确实没数据时会
+        变成每秒 glob + 开一次 SQLite，白白拖慢整个界面。
+        """
+        with self._lock:
+            if self.state.status in ACTIVE_STATUSES:
+                return False
+            if self.state.paths or self.state.urls or self.state.endpoints:
+                return False
+            if self._restore_cool and time.monotonic() - self._restore_cool < min_interval:
+                return False
+            res = self.restore_from_disk()
+            if not res.get("restored"):
+                self._restore_cool = time.monotonic()
+            return bool(res.get("restored"))
 
     def pause(self) -> dict:
         if self.state.status != "running":
@@ -358,7 +632,9 @@ class ScanManager:
         # 基于全局配置深拷贝后用 UI 参数覆盖
         cfg = self.base_cfg.model_copy(deep=True)
         download_only = state.mode == "download"
-        save_files = (not download_only) and bool(params.get("save_files"))
+        # 审计模式默认同时落盘前端代码：抓过的 HTML/JS/JSON/sourcemap 留一份，
+        # 事后能对着源码复核、跑 AST 与污点分析。只有前端显式传 false 才关。
+        save_files = (not download_only) and params.get("save_files", True) is not False
         cfg.scan.max_depth = int(params.get("depth", cfg.scan.max_depth))
         cfg.scan.concurrency = int(params.get("concurrency", cfg.scan.concurrency))
         cfg.scan.per_domain_qps = float(params.get("qps", cfg.scan.per_domain_qps))
@@ -522,9 +798,11 @@ class ScanManager:
         try:
             # 边跑边物化结果：运行中即把 SQLite 里的最新发现/接口/节点同步到
             # state，供前端「发现/接口/节点」选项卡实时展示（不再等任务完成）。
+            # 间隔 0.5s 而不是 2s：导出接口读的也是 state，间隔太长会出现
+            # 「任务已经在抓，但点导出还是 404 尚无路径数据」的空窗。
             scan_task = asyncio.create_task(orch.run(params.get("seeds", [])))
             while True:
-                done, _ = await asyncio.wait({scan_task}, timeout=2.0)
+                done, _ = await asyncio.wait({scan_task}, timeout=0.5)
                 if done:
                     break
                 await self._materialize(state, store)
@@ -692,32 +970,85 @@ MIME = {
 }
 
 
+def _pack_dir_to_zip(base: Path, out_path: Path) -> int:
+    """把 base 目录下的全部文件按原相对路径打进 out_path 这个 zip。
+
+    返回打包的文件数。`<主机名>/<URL路径>` 的层级原样保留，
+    解压后目录结构跟工具落盘时完全一致，能直接对着源码复核。
+    """
+    count = 0
+    with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        for p in sorted(base.rglob("*")):
+            if not p.is_file():
+                continue
+            try:
+                arc = p.relative_to(base).as_posix()
+            except ValueError:
+                continue  # 符号链接指向目录外，跳过
+            try:
+                zf.write(p, arcname=arc)
+            except OSError:
+                continue  # 单个文件读不了不该让整包失败
+            count += 1
+    return count
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):  # 静默默认访问日志
         pass
 
     # ---- 辅助 ----
     def _send(self, body: bytes, content_type: str, code: int = 200,
-              attachment: str | None = None) -> None:
+              attachment: str | None = None, no_store: bool = False) -> None:
         self.send_response(code)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
+        if no_store:
+            # 界面文件（index.html / app.js / style.css）必须每次回源。
+            # 这个服务不带 ETag / Last-Modified，浏览器会按启发式规则缓存，
+            # 改完前端后点刷新仍拿到旧页面——「节点页没有导出按钮」就是这么来的。
+            self.send_header("Cache-Control", "no-store, must-revalidate")
+            self.send_header("Pragma", "no-cache")
         if attachment:
             self.send_header("Content-Disposition", f'attachment; filename="{attachment}"')
         self.end_headers()
         try:
             self.wfile.write(body)
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
 
     def _json(self, obj: dict, code: int = 200) -> None:
         self._send(json.dumps(obj, ensure_ascii=False).encode(), "application/json; charset=utf-8", code)
 
+    def _send_stream(self, path: Path, content_type: str,
+                     attachment: str | None = None) -> None:
+        """把磁盘文件按块回传，用于 zip 这类可能几百 MB 的产物。"""
+        try:
+            size = path.stat().st_size
+        except OSError:
+            return self._json({"error": "打包失败：临时文件不存在"}, 500)
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(size))
+        if attachment:
+            self.send_header("Content-Disposition", f'attachment; filename="{attachment}"')
+        self.end_headers()
+        try:
+            with path.open("rb") as fh:
+                shutil.copyfileobj(fh, self.wfile, 256 * 1024)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            # 浏览器取消下载 / 关页面是常态，不是错误：静默收尾即可
+            pass
+        except OSError:
+            pass
+
     def _serve_file(self, path: Path, content_type: str) -> None:
         if not path.exists() or not path.is_file():
             self._json({"error": "not found"}, 404)
             return
-        self._send(path.read_bytes(), content_type)
+        # 静态界面文件一律 no-store：开发期改完前端刷新即生效，
+        # 不依赖用户手动清缓存（本服务不生成 ETag，缓存久了会看到旧界面）。
+        self._send(path.read_bytes(), content_type, no_store=True)
 
     # ---- GET ----
     def do_GET(self):  # noqa: N802
@@ -743,6 +1074,10 @@ class Handler(BaseHTTPRequestHandler):
             # 诊断用：各浏览器 cookie 数据库的加密格式（v10 可读 / v20 解不开）
             return self._json({"reports": probe_cookie_files([])})
         if path == "/api/scan/status":
+            # 进程刚起来时内存是空的：这里顺手把最近一次磁盘结果捞回来，
+            # 用户打开页面就能看到上一轮的清单，不用先猜"数据是不是丢了"。
+            # 内部有冷却与运行中保护，轮询不会把它变成反复读盘。
+            MGR.ensure_loaded()
             snap = MGR.state.live_snapshot()
             # can_start：当前是否可以直接开新任务（取消中也可强制重开）
             snap["can_start"] = MGR.can_start
@@ -765,6 +1100,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"files": rows, "dir": MGR.state.download_dir})
         if path == "/api/scan/files/export":
             return self._serve_files_export(u)
+        if path == "/api/scan/files/zip":
+            return self._serve_files_zip()
         if path == "/api/scan/report":
             fmt = parse_qs(u.query).get("format", ["md"])[0]
             return self._serve_report(fmt)
@@ -793,6 +1130,17 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(MGR.resume())
         if path == "/api/scan/config":
             return self._json(MGR.update_config(params))
+        if path == "/api/scan/restore":
+            # 重启后 / 任务结束后的手动重载：前端「重新载入磁盘结果」按钮走这里。
+            # 失败不抛异常，原因写在返回体的 error 字段里由提示条显示。
+            prefer = str(params.get("from", "") or "").strip()
+            res = MGR.restore_from_disk(prefer=prefer)
+            if not res.get("restored"):
+                return self._json({
+                    "error": "磁盘上没有可恢复的扫描结果（既无状态库也无 full.json）",
+                    **res,
+                }, 404)
+            return self._json(res)
         if path == "/api/login/launch":
             return self._handle_login_launch(params)
         if path == "/api/login/grab":
@@ -855,7 +1203,12 @@ class Handler(BaseHTTPRequestHandler):
         self._json(res, 200 if "error" not in res else 409)
 
     def _serve_paths_export(self, u) -> None:
-        """导出从代码里发现的路径清单（TXT / CSV / JSON）。"""
+        """导出这次扫到的 URL 清单（TXT / CSV / JSON）。
+
+        三个来源一起合并：paths（代码里发现的候选路径）、endpoints（方法探测）、
+        urls（真正抓过的节点）。少任何一个视图都会缺块：只有 paths 时页面与
+        静态资源不在里面，只有 urls 时从 JS 字面量里猜出来还没抓的路径不在里面。
+        """
         q = parse_qs(u.query)
         scope = (q.get("scope", ["all"])[0] or "all").lower()
         fmt = (q.get("format", ["txt"])[0] or "txt").lower()
@@ -863,9 +1216,17 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({
                 "error": f"不支持的导出参数：scope={scope} format={fmt}"
             }, 400)
-        targets = build_targets(MGR.state.paths, MGR.state.endpoints)
+        targets = build_targets(MGR.state.paths, MGR.state.endpoints,
+                                MGR.state.urls)
         if not targets:
-            return self._json({"error": "尚无路径数据，请先运行一次审计"}, 404)
+            # 内存空 ≠ 没有数据：重启进程、或上一轮任务早已结束，内存是全新的，
+            # 而 state-ui-<scan_id>.db 里结果完好。先把库灌回内存再重建一次清单，
+            # 否则用户刚扫完、重启一次就再也导不出东西，只能重扫。
+            MGR.restore_from_disk()
+            targets = build_targets(MGR.state.paths, MGR.state.endpoints,
+                                    MGR.state.urls)
+        if not targets:
+            return self._json({"error": "尚无路径数据，请先运行一次任务"}, 404)
         text = render_targets(targets, scope, fmt)
         self._send(
             export_bytes(text, fmt), EXPORT_CONTENT_TYPES[fmt],
@@ -895,6 +1256,38 @@ class Handler(BaseHTTPRequestHandler):
         }
         self._send(json.dumps(manifest, ensure_ascii=False, indent=2).encode(),
                    MIME[".json"], attachment="files.json")
+
+    def _serve_files_zip(self) -> None:
+        """把落盘的前端代码打包成一个 zip 下载。
+
+        为什么要有这个：审计跑完，代码散在 downloads-audit/<任务号>/<主机>/...
+        目录里，一次扫几百个域就是上千个文件，靠「文件」选项卡一页页看无法带走。
+        打包后拿到本地就能直接解压跑 AST / 污点分析 / 扔给别的工具。
+
+        zip 先落到临时文件再流式回传，不把几百 MB 全塞进内存；
+        回传结束就删临时文件，不占磁盘。
+        """
+        root = MGR.state.download_dir
+        if not root or not Path(root).is_dir():
+            return self._json({"error": "当前任务没有保存前端代码"}, 404)
+        base = Path(root)
+        if not any(p.is_file() for p in base.rglob("*")):
+            return self._json({"error": "保存目录里还没有文件"}, 404)
+        tmp = tempfile.NamedTemporaryFile(
+            prefix="code-", suffix=".zip", delete=False, dir=str(TEMP_DIR),
+        )
+        tmp.close()
+        tmp_path = Path(tmp.name)
+        try:
+            if _pack_dir_to_zip(base, tmp_path) == 0:
+                return self._json({"error": "保存目录里还没有文件"}, 404)
+            name = f"code-{MGR.state.scan_id or 'scan'}.zip"
+            self._send_stream(tmp_path, "application/zip", attachment=name)
+        finally:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
 
     def _serve_report(self, fmt: str) -> None:
         # 下载模式没有审计报告，导出落盘清单（_manifest.json）
@@ -1050,6 +1443,11 @@ def main() -> None:
     )
     base_cfg = Config.load(args.config)
     MGR = ScanManager(base_cfg)
+
+    if _port_is_reachable(args.host, args.port):
+        print(f"[!] 端口 {args.port} 已有服务在响应，未启动前端审计 Web UI")
+        print("    当前地址可能属于其他本地服务，请检查端口对应进程或改用 -p 指定空闲端口")
+        sys.exit(1)
 
     try:
         httpd = ThreadingHTTPServer((args.host, args.port), Handler)

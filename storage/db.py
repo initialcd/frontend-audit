@@ -106,9 +106,52 @@ def new_scan_id() -> str:
     return f"{datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
 
 
+def _sid_of(path: Path) -> str:
+    """从 `state-ui-<scan_id>.db` 文件名里取批次号；名字不合规返回空串。
+
+    只读恢复时优先认文件名而不是 meta.active_scan：后者是"最后一次写入者"，
+    与 `reports-ui/<scan_id>/` 这类按文件名建的产物目录可能不一致。
+    """
+    name = Path(path).name
+    for prefix in ("state-ui-", "state-"):
+        if name.startswith(prefix) and name.endswith(".db"):
+            return name[len(prefix):-len(".db")]
+    return ""
+
+
+def _connect_ro(path: Path) -> sqlite3.Connection:
+    """只读连接：先用 `mode=ro` 探活，失败再退到 `immutable=1`。
+
+    `mode=ro` 会读 WAL 里尚未 checkpoint 的帧（进程被强杀时最新数据就在那儿），
+    代价是 SQLite 需要可写的 `-shm` 才能建共享内存。目录只读、`-shm` 被别的
+    进程独占时它会抛 `SQLITE_READONLY` / `SQLITE_BUSY`；这时退到 `immutable=1`，
+    不建锁不建 shm，代价是看不到 WAL 里的帧。宁可读到略旧一点的完整快照，
+    也不要让整个恢复直接失败——失败的表现是「导出 404」，用户根本无从判断。
+    """
+    try:
+        conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True,
+                               check_same_thread=False)
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
+        return conn
+    except sqlite3.Error:
+        return sqlite3.connect(f"file:{path.as_posix()}?immutable=1", uri=True,
+                               check_same_thread=False)
+
+
 class Store:
-    def __init__(self, path: str | Path, scan_id: str = "", reuse: bool = True):
+    def __init__(self, path: str | Path, scan_id: str = "", reuse: bool = True,
+                 readonly: bool = False):
         self.path = Path(path)
+        self.readonly = bool(readonly)
+        if self.readonly:
+            # 只读打开（Web UI 从磁盘恢复历史结果时用）：
+            # 普通连接会执行 PRAGMA journal_mode=WAL 与 INSERT meta.active_scan，
+            # 那是**写**——抬高被读库的 mtime（把恢复排序搅乱）、在旁边生成
+            # -wal/-shm（被清理逻辑当成另一个任务）。只读连接一个字节都不改。
+            self.conn = _connect_ro(self.path)
+            self.scan_id = scan_id or self._active_scan() or _sid_of(self.path)
+            self._lock = asyncio.Lock()
+            return
         self.conn = sqlite3.connect(str(self.path), check_same_thread=False)
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript(SCHEMA)

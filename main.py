@@ -74,10 +74,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--save-files", action="store_true",
                    help="审计模式同时把抓到的前端代码落盘（HTML / JS / JSON / "
                         "sourcemap），目录用 -o/--output；审计结论不受影响")
-    p.add_argument("--export", choices=["none", "all", "api", "source"],
+    p.add_argument("--export", choices=["none", "all", "api", "source", "node", "page", "asset"],
                    default="none",
                    help="扫描结束后导出路径清单：all=全部 / api=仅接口 / "
-                        "source=仅源码脚本（默认 none；报告目录总会生成 paths-*.txt）")
+                        "source=仅源码脚本 / node=真正抓过的节点 / page=HTML 页面 / "
+                        "asset=静态资源（默认 none；报告目录总会生成 paths-*.txt）")
     p.add_argument("--export-format", choices=["txt", "csv", "json"], default="txt",
                    help="导出格式（默认 txt，每行一个 URL，可直接喂 nuclei / ffuf / Burp）")
     p.add_argument("--export-out", default=None,
@@ -340,8 +341,10 @@ async def amain(args: argparse.Namespace) -> int:
     out = await write_reports(cfg, store, summary)
     exported = ""
     if args.export != "none":
-        # 导出读的是同一个库：paths 是采集事实，endpoints 补方法与状态码。
-        targets = build_targets(await store.all_paths(), await store.all_endpoints())
+        # 导出读的是同一个库：paths 是采集事实，endpoints 补方法与状态码，
+        # urls 补「真正抓过的节点」（含页面/静态资源与抓取失败记录）。
+        targets = build_targets(await store.all_paths(), await store.all_endpoints(),
+                                await store.all_urls())
         text = render_targets(targets, args.export, args.export_format)
         if args.export_out:
             dest = Path(args.export_out)
@@ -364,7 +367,7 @@ async def amain(args: argparse.Namespace) -> int:
         print(f"增强渲染：{summary.rendered} 个页面，CDP 发现 {summary.render_js_urls} 个可抓资源，"
               f"{summary.render_route_count} 条路由")
     print(f"跳过：白名单外 {summary.skipped_scope}，重复 {summary.skipped_dup}，超预算 {summary.skipped_budget}")
-    print(f"候选路径：{summary.paths} 条（报告目录已生成 paths-all / paths-api / paths-source.txt）")
+    print(f"候选路径：{summary.paths} 条（报告目录已生成 paths-all / paths-api / paths-source / paths-node.txt）")
     if args.save_files:
         print(f"前端代码：{summary.downloaded} 个文件 → {orch.download_dir}")
     if exported:

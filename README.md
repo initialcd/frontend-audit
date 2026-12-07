@@ -11,9 +11,13 @@
 - 增加 Node 侧 AST 语义分析引擎。正则命中后先判断可疑值实际被赋予什么对象，版本号等常见误报不会直接进入后续结论；解析失败时保留原始命中，不会因为引擎异常丢掉线索。
 - 增加 sourcemap 输入处理。`sourcesContent` 中的源码可以进入同一条审计流水线，并处理打包运行时代码和重复记录。
 - 增加运行时核验。渲染期间记录真实出站请求，用于核对静态发现的值是否确实出现在请求中；未命中只标记为未验证，不把它当成证伪。
-- 完善路径采集与导出。采集结果保留完整记录，再按 `all`、`api`、`source` 三种视图导出 TXT、CSV 或 JSON，不会因为探测失败或预算耗尽而删除路径。
+- 完善路径采集与导出。采集结果保留完整记录，再按 `all`、`node`、`api`、`source`、`page`、`asset` 六种视图导出 TXT、CSV 或 JSON，不会因为探测失败或预算耗尽而删除路径。
 - 完善断点续跑、内容哈希去重、失败计数、代理适配和限速抖动，减少重复抓取，也避免系统代理环境影响目标可达性判断。
-- 增加受控污点分析样本、AST 稳定性测试、报告保存和路径导出测试。发布版当前测试套件为 274 个用例，AST 引擎自检为 11/11。
+- 增加受控污点分析样本、AST 稳定性测试、报告保存和路径导出测试。发布版当前测试套件为 299 个用例，AST 引擎自检为 11/11。
+- Web UI 三处导出入口各自独立：进度页可选全部六种范围，节点页只导已抓节点，接口页只导接口；任一页无数据时该页按钮自动置灰，不会点出空文件。
+- 静态资源改为 `Cache-Control: no-store`，改完前端刷新即生效，不会被浏览器启发式缓存卡在旧页面。
+- 路径导出支持从磁盘状态库恢复：Web UI 重启或任务结束后导出的仍是上次结果，不再报「尚无路径数据」。
+- 任务运行中可随时导出已采集的部分结果，不必等扫描结束。
 
 ## 功能
 
@@ -29,7 +33,7 @@
 - JSON 配置块分析：内联 JSON 中的安全字段哈希泄露检测。
 - LLM 二次审计：把正则命中的可疑片段交给 DeepSeek 确认，默认只对 JS 开启，JSON 可按需开启。未配置 Key 时自动降级为纯本地正则，不报错、不中断。
 - 接口探测：对发现的 API 路径发 OPTIONS / POST，判断可用方法与 CORS。
-- 路径清单导出：从代码里挖到的 URL 可一键导出 TXT / CSV / JSON，三种视图（全部 / 仅接口 / 仅源码）；报告目录自动生成 `paths-all/api/source.txt` 与 `paths.csv`，TXT 每行一个 URL，可直接喂 nuclei / ffuf / Burp。
+- 路径清单导出：从代码里挖到的 URL 可一键导出 TXT / CSV / JSON，六种视图（全部 / 节点 / 接口 / 源码 / 页面 / 资源）；报告目录自动生成 `paths-all/node/api/source.txt` 与 `paths.csv`，TXT 每行一个 URL，可直接喂 nuclei / ffuf / Burp。
 - 审计同时落盘：审计模式下勾选即把抓到的 HTML / JS / JSON / sourcemap 额外存一份，审计结论不受影响，也不重复发请求。
 - 增强渲染：Playwright + CDP + JS Hook。渲染期把浏览器实际请求的资源（脚本、页面、接口）全部交给抓取层重新原始抓取 —— 包含只有运行期才知道地址的 JS 跳转目标与 AJAX 接口。
 - 域名白名单约束：未配置白名单拒绝运行，递归不越界。
@@ -61,7 +65,7 @@ python -m playwright install chromium     # 下载 chromium 与 headless shell�
 ```bash
 python -c "import httpx,pydantic,yaml;print('依赖就绪')"   # 1. 运行依赖
 node engine/ast_scan.js --selftest                         # 2. AST 引擎自检（预期 11/11）
-python -m pytest -q                                        # 3. 完整测试（当前预期 274 passed）
+python -m pytest -q                                        # 3. 完整测试（当前预期 299 passed）
 python tests/probe_llm.py                                  # 4. DeepSeek 链路：模型名 / Key / JSON 输出
 python tests/probe_llm_budget.py                           # 5. token 预算与并发稳定性
 python tests/probe_webui_restart.py                        # 6. 取消 / 重开 / 强制复位
@@ -233,13 +237,16 @@ Web UI 对应「审计」模式里的「同时保存前端代码」勾选框；�
 
 ## 导出路径清单
 
-从代码里挖到的 URL 是资产发现的主要产物，这里把它变成外部工具能直接消费的清单。三个视图只筛不改数据：
+从代码里挖到的 URL 是资产发现的主要产物，这里把它变成外部工具能直接消费的清单。六个视图只筛不改数据：
 
 | `--export` | 内容 | 用途 |
 |---|---|---|
-| `all` | 全部候选路径 | 资产盘点 |
+| `all` | 全部候选路径 + 已抓节点 | 资产盘点 |
+| `node` | 真正抓过的 URL（含抓取失败那批） | 复核覆盖面 / 断点续跑对账 |
 | `api` | 接口形态（含浏览器运行时真实请求） | 喂 nuclei / ffuf / Burp |
 | `source` | 源码 / 脚本（`.js` `.vue` `.ts` `.map` 等） | 后续 AST / 源码分析 |
+| `page` | HTML 页面 | 逐个页面复看 |
+| `asset` | 静态资源（图片 / 字体 / 样式等） | 资源清单 |
 
 ```bash
 # 只导出接口，TXT 每行一个 URL
@@ -250,11 +257,11 @@ python main.py -u urls.txt --domains example.com --export all \
   --export-format csv --export-out ./targets.csv
 ```
 
-关键点：导出读的是 `paths` 与 `endpoints` 两张表。`paths` 记录「采集到过这条路径」这一事实，因此接口探测预算耗尽、请求失败、危险路径跳过 POST 都不会让 URL 从清单里消失；`endpoints` 只补方法与状态码。
+关键点：导出读的是 `paths`、`endpoints`、`urls` 三张表一起合并。`paths` 记录「采集到过这条路径」这一事实，因此接口探测预算耗尽、请求失败、危险路径跳过 POST 都不会让 URL 从清单里消失；`endpoints` 只补方法与状态码；`urls` 补「这个地址真的抓到过没、状态码多少、多大、第几层」。CSV 因此有 11 列：`url,method,status,kind,origin,allow,cors,source,size,depth,fetched`。
 
-即使不加 `--export`，报告目录也会生成 `paths-all.txt`、`paths-api.txt`、`paths-source.txt` 与 `paths.csv`，任务结束直接拿，不必再进界面点导出。
+即使不加 `--export`，报告目录也会生成 `paths-all.txt`、`paths-node.txt`、`paths-api.txt`、`paths-source.txt` 与 `paths.csv`，任务结束直接拿，不必再进界面点导出。
 
-Web UI：「接口」选项卡顶部选范围后点「导出 URL (TXT) / CSV / JSON」；「文件」选项卡导出的是落盘文件清单。
+Web UI 三个入口都能导：进度页常驻的导出条（选范围 + TXT/CSV/JSON，**运行中即可导出当前已有结果**）、「节点」选项卡的「导出节点 URL / 节点 CSV / 全量 CSV」、「接口」选项卡只导接口。导出读的是磁盘上的状态库，Web UI 重启或任务结束后照样能导，不用重跑。 「文件」选项卡导出的是落盘文件清单与 ZIP 包。
 
 ## 审计对象（服务器原始响应 vs 浏览器执行结果）
 
@@ -303,13 +310,15 @@ python webui.py -p 9000
 python webui.py -c config.local.yaml   # 指定配置
 ```
 
+启动前会检查监听端口是否已有 TCP 服务响应。若 `127.0.0.1:8000` 已被本地目标站点或其他服务占用，程序会停止并提示改用 `-p`，避免把目标站点的 `/login` 页面误认为 Web UI。Web UI 自身只提供 `/`、`/index.html`、`/web/*` 和 `/api/*` 路由，不提供 `/login`。
+
 页面左上角先选运行模式，两种模式共用同一套递归引擎。
 
 仅下载是默认项，离线可用。它只做递归抓取存盘，不审计、不调 LLM、不需要 API Key，界面显示「进度 / 节点 / 文件」三个选项卡，可指定输出目录。下载模式同样支持增强渲染：SPA 运行时才加载的 chunk 只有渲染才能发现。
 
 审计模式在抓取基础上做敏感信息审计和接口发现，显示「发现 / 接口 / 节点」选项卡，完成后可下载 `report.md` 与 `full.json`。未配置 API Key 时页面会提示将自动降级为纯本地正则，效果等同 CLI 的 `--no-llm`。
 
-「接口」选项卡顶部可按范围导出路径清单：全部 / 仅接口 / 仅源码，格式 TXT / CSV / JSON。勾选「同时保存前端代码」后，审计的同时把抓到的 HTML / JS / JSON / sourcemap 落盘；输出目录留空时按任务号分目录（`downloads-audit/<任务号>`），任务结束在「文件」选项卡查看与导出清单。
+「节点」选项卡顶部可导出这一页的节点清单（TXT / CSV / JSON，或直接导全量 CSV）；「接口」选项卡只导接口视图；要换别的范围回「进度」选项卡，那里常驻一条导出条，六个范围任选。三处按钮各自判数据：没有对应数据时自动置灰，不会点出空文件。勾选「同时保存前端代码」后，审计的同时把抓到的 HTML / JS / JSON / sourcemap 落盘；输出目录留空时按任务号分目录（`downloads-audit/<任务号>`），任务结束在「文件」选项卡查看与导出清单，也可直接「打包下载全部代码（ZIP）」。
 
 两项容易踩的配置在页面上都有明确提示：
 
@@ -521,7 +530,7 @@ _this.setRequestHeader('x-header-signature', signature.toUpperCase());
 
 - `report.md`：敏感信息表、接口探测表、节点明细。
 - `full.json`：全量结构化数据（含 `paths` 与 `endpoints`）。
-- `paths-all.txt` / `paths-api.txt` / `paths-source.txt`：三种视图的路径清单，每行一个 URL。
+- `paths-all.txt` / `paths-node.txt` / `paths-api.txt` / `paths-source.txt`：各视图的路径清单，每行一个 URL。
 - `paths.csv`：带 BOM 的 CSV，含方法、状态码、来源，Excel 直接打开。
 
 ## 注意事项

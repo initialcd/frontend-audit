@@ -96,12 +96,26 @@ def test_filter_targets_views():
         {"url": "http://h/api/user", "kind": "api"},
         {"url": "http://h/app.js", "kind": "source_file"},
         {"url": "http://h/index.html", "kind": "page"},
+        {"url": "http://h/logo.png", "kind": "asset"},
     ]
     assert [t["url"] for t in filter_targets(targets, "api")] == ["http://h/api/user"]
     assert [t["url"] for t in filter_targets(targets, "source")] == ["http://h/app.js"]
+    assert [t["url"] for t in filter_targets(targets, "page")] == ["http://h/index.html"]
+    assert [t["url"] for t in filter_targets(targets, "asset")] == ["http://h/logo.png"]
     assert filter_targets(targets, "all") == targets
     # 未知视图按全量：界面上点错不该给一张空表
     assert filter_targets(targets, "bogus") == targets
+
+
+def test_filter_targets_node_only_keeps_fetched():
+    """node 视图只认「真抓过」标记，不看 kind——页面 / 脚本 / 接口都算节点。"""
+    targets = [
+        {"url": "http://h/a.js", "kind": "source_file", "node": True},
+        {"url": "http://h/index.html", "kind": "page", "node": True},
+        {"url": "http://h/api/guess", "kind": "api", "node": False},
+    ]
+    assert [t["url"] for t in filter_targets(targets, "node")] == \
+        ["http://h/a.js", "http://h/index.html"]
 
 
 # ---------- 渲染 ----------
@@ -127,10 +141,31 @@ def test_render_csv_header_and_method_rows():
                        allow="GET,POST", cors="*", source="http://h/app.js")]
     rows = list(csv.reader(io.StringIO(render_targets(targets, "all", "csv"))))
     assert rows[0] == ["url", "method", "status", "kind", "origin",
-                       "allow", "cors", "source"]
+                       "allow", "cors", "source", "size", "depth", "fetched"]
     assert rows[1] == ["http://h/api/user", "GET", "200", "api", "static",
-                       "GET,POST", "*", "http://h/app.js"]
+                       "GET,POST", "*", "http://h/app.js", "", "", ""]
     assert rows[2][:3] == ["http://h/api/user", "POST", "403"]
+
+
+def test_render_csv_node_columns_carry_status_size_depth():
+    """节点视图导出的 CSV 必须带抓取事实：状态码、响应大小、深度、是否真抓过。
+
+    这三列只有 urls 表有，从代码字面量里猜出来的候选路径一律留空，
+    这样表格里一眼能分清「真打开过的」和「只是字符串」。
+    """
+    targets = build_targets(
+        [{"url": "http://h/api/guess", "kind": "api", "origin": "static"}],
+        [],
+        [{"url": "http://h/index.html", "final_url": "http://h/index.html",
+          "status": 200, "size": 5120, "depth": 1, "kind": "html"}],
+    )
+    rows = list(csv.reader(io.StringIO(render_targets(targets, "node", "csv"))))
+    assert rows[0][-3:] == ["size", "depth", "fetched"]
+    assert rows[1][0] == "http://h/index.html"
+    assert rows[1][2] == "200"          # status 列用抓取时的真实状态码
+    assert rows[1][-3:] == ["5120", "1", "yes"]
+    # 只有 1 行：未抓过的候选路径不在 node 视图里
+    assert len(rows) == 2
 
 
 def test_render_csv_escapes_formula_injection():

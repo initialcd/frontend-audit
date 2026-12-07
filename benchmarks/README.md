@@ -4,7 +4,7 @@
 
 ```
 benchmarks/
-  jnwy-vue/
+  demo-vue/
     labels.json        # 人工标注（唯一需要手写的文件）
     notes.md           # 可选：该目标的背景、判定依据、争议条目
 ```
@@ -13,10 +13,10 @@ benchmarks/
 
 ```json
 {
-  "target": "jnwy.example.com",
+  "target": "example.com",
   "expected": [
     {
-      "source_url": "http://jnwy.example.com/assets/js/app.js",
+      "source_url": "http://example.com/assets/js/app.js",
       "value": "AKIAIOSFODNN7EXAMPLE",
       "ftype": "aws_ak",
       "rule_id": "secret.aws_ak",
@@ -51,7 +51,7 @@ benchmarks/
 生成骨架：
 
 ```bash
-python bench/evaluate.py --suggest reports/20261015-101030 --out benchmarks/jnwy-vue/labels.json
+python bench/evaluate.py --suggest reports/20261015-101030 --out benchmarks/demo-vue/labels.json
 ```
 
 人工把每条 `confirmed` 填 `true` / `false`，然后手工追加漏报项（工具没报出来但确实是问题的条目——这批数据只能靠人补，工具自己发现不了）。
@@ -59,13 +59,13 @@ python bench/evaluate.py --suggest reports/20261015-101030 --out benchmarks/jnwy
 评估：
 
 ```bash
-python bench/evaluate.py --labels benchmarks/jnwy-vue/labels.json --report reports/20261015-101030
+python bench/evaluate.py --labels benchmarks/demo-vue/labels.json --report reports/20261015-101030
 ```
 
 消融对比（同一个标注集跑多组结果）：
 
 ```bash
-python bench/evaluate.py --labels benchmarks/jnwy-vue/labels.json --compare reports/A reports/B reports/C --json bench/out/ablation.json
+python bench/evaluate.py --labels benchmarks/demo-vue/labels.json --compare reports/A reports/B reports/C --json bench/out/ablation.json
 ```
 
 ## 标注纪律

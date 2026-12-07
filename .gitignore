@@ -24,8 +24,9 @@ login_state*.json
 _login_profile
 
 # ---- 扫描产物与测试样本：是被测目标的源码/密钥/接口，属于客户敏感资产 ----
-jnwy_frontend/
-jnwy_adminx/
+# 抓取出来的站点镜像一律不入库（按输出目录 -o 自行加规则）
+scan-*/
+*/_frontend_dump/
 config.smoke.yaml
 config.spa-test.yaml
 *.db
@@ -35,3 +36,9 @@ config.spa-test.yaml
 # ---- Node 侧语义分析引擎的依赖与临时产物 ----
 engine/node_modules/
 engine/_probe*.json
+
+# ---- Web UI 本地运行日志 ----
+ui-*.log
+ui-*.err
+fixture.log
+fixture.err

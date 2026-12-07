@@ -77,13 +77,16 @@ async def write_reports(cfg: Config, store: Store, summary) -> Path:
         _render_html(cfg, summary, stats, findings, endpoints, urls, stamp), encoding="utf-8"
     )
 
-    # 路径清单：报告目录里直接放三份，任务结束不用再进界面点导出。
-    # TXT 给 nuclei/ffuf，CSV 给人复核；source 视图给后续 AST/源码分析。
-    targets = build_targets(paths, endpoints)
+    # 路径清单：报告目录里直接放四份，任务结束不用再进界面点导出。
+    # TXT 给 nuclei/ffuf，CSV 给人复核；source 视图给后续 AST/源码分析；
+    # node 视图是这次真正抓过的节点（含抓取失败的），拿去做比对/复扫。
+    targets = build_targets(paths, endpoints, urls)
     (out / "paths-all.txt").write_text(render_targets(targets, "all", "txt"), encoding="utf-8")
     (out / "paths-api.txt").write_text(render_targets(targets, "api", "txt"), encoding="utf-8")
     (out / "paths-source.txt").write_text(
         render_targets(targets, "source", "txt"), encoding="utf-8")
+    (out / "paths-node.txt").write_text(
+        render_targets(targets, "node", "txt"), encoding="utf-8")
     (out / "paths.csv").write_bytes(export_bytes(render_targets(targets, "all", "csv"), "csv"))
     return out
 
